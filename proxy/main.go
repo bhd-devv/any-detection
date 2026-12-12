@@ -1,0 +1,491 @@
+package main
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"log"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/net/http2"
+)
+
+type connCtxKey struct{}
+type reqCtxKey struct{}
+
+type ConnFingerprint struct {
+	TLS       *TLSFingerprint
+	H2Snooper *h2SnooperConn
+	TCP       TCPFingerprint
+	// Результат узгодження TLS (окремо від пропозиції клієнта в ClientHello).
+	NegotiatedVersion uint16
+	NegotiatedALPN    string
+}
+
+// trackedConn — розшифрований потік з'єднання разом із його відбитком.
+// ConnectionState дає x/net/http2 доступ до TLS-стану, хоча сам об'єкт не є
+// *tls.Conn.
+type trackedConn struct {
+	net.Conn
+	fp      *ConnFingerprint
+	tlsConn *tls.Conn
+}
+
+func (c *trackedConn) ConnectionState() tls.ConnectionState {
+	return c.tlsConn.ConnectionState()
+}
+
+// chanListener віддає http.Server вже підготовлені HTTP/1.1-з'єднання.
+type chanListener struct {
+	ch   chan net.Conn
+	addr net.Addr
+	done chan struct{}
+	once sync.Once
+}
+
+func newChanListener(addr net.Addr) *chanListener {
+	return &chanListener{ch: make(chan net.Conn), addr: addr, done: make(chan struct{})}
+}
+
+func (l *chanListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ch:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *chanListener) Close() error {
+	l.once.Do(func() { close(l.done) })
+	return nil
+}
+
+func (l *chanListener) Addr() net.Addr { return l.addr }
+
+func (l *chanListener) push(c net.Conn) bool {
+	select {
+	case l.ch <- c:
+		return true
+	case <-l.done:
+		return false
+	}
+}
+
+func tlsVersionName(v uint16) string {
+	switch v {
+	case tls.VersionTLS13:
+		return "TLS 1.3"
+	case tls.VersionTLS12:
+		return "TLS 1.2"
+	case tls.VersionTLS11:
+		return "TLS 1.1"
+	case tls.VersionTLS10:
+		return "TLS 1.0"
+	default:
+		return ""
+	}
+}
+
+// connServer приймає TCP, читає ClientHello й TCP-дані у власній горутині
+// з'єднання (не блокуючи Accept), виконує штатний TLS handshake і
+// маршрутизує за узгодженим ALPN: h2 → http2.Server, інакше → HTTP/1.1.
+type connServer struct {
+	tlsConfig *tls.Config
+	p0fSocket string
+	synCache  *synCache
+	handler   http.Handler
+	h1Server  *http.Server
+	h1Ln      *chanListener
+	h2Server  *http2.Server
+	baseCtx   context.Context
+
+	mu      sync.Mutex
+	h2Conns map[net.Conn]struct{}
+}
+
+func (cs *connServer) serve(ln net.Listener) error {
+	for {
+		raw, err := ln.Accept()
+		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				time.Sleep(50 * time.Millisecond)
+				continue
+			}
+			return err
+		}
+		go cs.handle(raw)
+	}
+}
+
+func (cs *connServer) handle(raw net.Conn) {
+	var remoteIP net.IP
+	var remotePort uint16
+	if addr, ok := raw.RemoteAddr().(*net.TCPAddr); ok {
+		remoteIP = addr.IP
+		if addr.Port > 0 && addr.Port <= 65535 {
+			remotePort = uint16(addr.Port)
+		}
+	}
+
+	tcpFP := extractTCPFingerprint(raw, remoteIP, remotePort, cs.p0fSocket, cs.synCache)
+	peekedConn, tlsFP := peekClientHello(raw)
+	tlsConn := tls.Server(peekedConn, cs.tlsConfig)
+
+	hsCtx, cancel := context.WithTimeout(cs.baseCtx, 10*time.Second)
+	err := tlsConn.HandshakeContext(hsCtx)
+	cancel()
+	if err != nil {
+		_ = tlsConn.Close()
+		return
+	}
+
+	state := tlsConn.ConnectionState()
+	snooper := newH2SnooperConn(tlsConn)
+	fp := &ConnFingerprint{
+		TLS:               tlsFP,
+		H2Snooper:         snooper,
+		TCP:               tcpFP,
+		NegotiatedVersion: state.Version,
+		NegotiatedALPN:    state.NegotiatedProtocol,
+	}
+	tc := &trackedConn{Conn: snooper, fp: fp, tlsConn: tlsConn}
+
+	if state.NegotiatedProtocol == "h2" {
+		cs.mu.Lock()
+		cs.h2Conns[tc] = struct{}{}
+		cs.mu.Unlock()
+		defer func() {
+			cs.mu.Lock()
+			delete(cs.h2Conns, tc)
+			cs.mu.Unlock()
+		}()
+		cs.h2Server.ServeConn(tc, &http2.ServeConnOpts{
+			Context:    context.WithValue(cs.baseCtx, connCtxKey{}, fp),
+			BaseConfig: cs.h1Server,
+			Handler:    cs.handler,
+		})
+		return
+	}
+
+	if !cs.h1Ln.push(tc) {
+		_ = tc.Close()
+	}
+}
+
+func (cs *connServer) closeH2Conns() {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	for c := range cs.h2Conns {
+		_ = c.Close()
+	}
+}
+
+// fingerprintHandler прив'язує HTTP-відбиток (JA4H, порядок заголовків) до
+// конкретного запиту/потоку, а не до з'єднання.
+func fingerprintHandler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if fp, ok := r.Context().Value(connCtxKey{}).(*ConnFingerprint); ok && fp != nil && fp.H2Snooper != nil {
+			if reqFP := fp.H2Snooper.Lookup(r.Method, r.RequestURI); reqFP != nil {
+				r = r.WithContext(context.WithValue(r.Context(), reqCtxKey{}, reqFP))
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// applyFingerprintHeaders записує службові заголовки для upstream.
+func applyFingerprintHeaders(req *http.Request, sharedSecret string) {
+	stripUntrustedHeaders(req.Header)
+	req.Header.Set("X-Forwarded-Proto", "https")
+
+	fp, ok := req.Context().Value(connCtxKey{}).(*ConnFingerprint)
+	if !ok || fp == nil {
+		return
+	}
+	if sharedSecret != "" {
+		req.Header.Set("X-Proxy-Secret", sharedSecret)
+	}
+	if fp.TLS != nil {
+		if fp.TLS.JA4 != "" {
+			req.Header.Set("X-TLS-JA4", fp.TLS.JA4)
+		}
+		if fp.TLS.JA4Raw != "" {
+			req.Header.Set("X-TLS-JA4-RAW", fp.TLS.JA4Raw)
+		}
+		if fp.TLS.JA3 != "" {
+			req.Header.Set("X-TLS-JA3", fp.TLS.JA3)
+		}
+		if fp.TLS.JA3Text != "" {
+			req.Header.Set("X-TLS-JA3-TEXT", fp.TLS.JA3Text)
+		}
+		req.Header.Set("X-TLS-GREASE", strconv.FormatBool(fp.TLS.HasGREASE))
+		if fp.TLS.ALPN != "" {
+			// Перший протокол, запропонований клієнтом у ClientHello.
+			req.Header.Set("X-TLS-ALPN", fp.TLS.ALPN)
+		}
+		if fp.TLS.TLSVersion != "" {
+			req.Header.Set("X-TLS-OFFERED-VERSION", fp.TLS.TLSVersion)
+		}
+	}
+	if name := tlsVersionName(fp.NegotiatedVersion); name != "" {
+		req.Header.Set("X-TLS-VERSION", name)
+	}
+	if fp.NegotiatedALPN != "" {
+		req.Header.Set("X-TLS-NEGOTIATED-ALPN", fp.NegotiatedALPN)
+	}
+	if fp.H2Snooper != nil {
+		if h2 := fp.H2Snooper.Fingerprint(); h2 != nil {
+			if h2.AkamaiFP != "" {
+				req.Header.Set("X-H2-FP", h2.AkamaiFP)
+			}
+			if h2.AkamaiHash != "" {
+				req.Header.Set("X-H2-AKAMAI-HASH", h2.AkamaiHash)
+			}
+		}
+	}
+	if reqFP, ok := req.Context().Value(reqCtxKey{}).(*RequestFingerprint); ok && reqFP != nil {
+		req.Header.Set("X-HTTP-FP-SCOPE", "request")
+		if reqFP.JA4H != "" {
+			req.Header.Set("X-HTTP-JA4H", reqFP.JA4H)
+		}
+		if reqFP.HeaderOrder != "" {
+			req.Header.Set("X-HTTP-HEADER-ORDER", reqFP.HeaderOrder)
+		}
+		if reqFP.HTTPVersion != "" {
+			req.Header.Set("X-HTTP-VERSION", reqFP.HTTPVersion)
+		}
+		if reqFP.PseudoOrder != "" {
+			req.Header.Set("X-H2-PSEUDO-ORDER", reqFP.PseudoOrder)
+		}
+	} else {
+		// Відбиток саме цього запиту не знайдено — нічого не успадковуємо.
+		req.Header.Set("X-HTTP-FP-SCOPE", "unavailable")
+		if req.ProtoMajor == 2 {
+			req.Header.Set("X-HTTP-VERSION", "HTTP/2.0")
+		} else if req.Proto != "" {
+			req.Header.Set("X-HTTP-VERSION", req.Proto)
+		}
+	}
+	if fp.TCP.Source != "" {
+		req.Header.Set("X-TCP-SOURCE", fp.TCP.Source)
+	}
+	if fp.TCP.IPVersion > 0 {
+		req.Header.Set("X-TCP-IP-VERSION", strconv.Itoa(fp.TCP.IPVersion))
+	}
+	if fp.TCP.TTL > 0 {
+		req.Header.Set("X-TCP-TTL", strconv.Itoa(fp.TCP.TTL))
+	}
+	if fp.TCP.MSS > 0 {
+		req.Header.Set("X-TCP-MSS", strconv.Itoa(fp.TCP.MSS))
+	}
+	if fp.TCP.MTU > 0 {
+		req.Header.Set("X-TCP-MTU", strconv.Itoa(fp.TCP.MTU))
+	}
+	if fp.TCP.Window > 0 {
+		req.Header.Set("X-TCP-Window", strconv.Itoa(fp.TCP.Window))
+	}
+	if fp.TCP.WScale > 0 {
+		req.Header.Set("X-TCP-WSCALE", strconv.Itoa(fp.TCP.WScale))
+	}
+	if fp.TCP.Options != "" {
+		req.Header.Set("X-TCP-OPTIONS", fp.TCP.Options)
+	}
+	if fp.TCP.JA4T != "" {
+		req.Header.Set("X-TCP-JA4T", fp.TCP.JA4T)
+	}
+	if fp.TCP.OS != "" {
+		req.Header.Set("X-TCP-OS", fp.TCP.OS)
+	}
+	if fp.TCP.P0f != "" {
+		req.Header.Set("X-TCP-P0F", fp.TCP.P0f)
+	}
+}
+
+func generateSelfSignedCert() (tls.Certificate, error) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+
+	tmpl := x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: "antidetect-proxy.local"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
+		KeyUsage:     x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"localhost", "antidetect-proxy.local"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+
+	derBytes, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+
+	return tls.Certificate{
+		Certificate: [][]byte{derBytes},
+		PrivateKey:  priv,
+	}, nil
+}
+
+func stripUntrustedHeaders(h http.Header) {
+	for key := range h {
+		upper := strings.ToUpper(key)
+		if strings.HasPrefix(upper, "X-TLS-") ||
+			strings.HasPrefix(upper, "X-H2-") ||
+			strings.HasPrefix(upper, "X-HTTP-") ||
+			strings.HasPrefix(upper, "X-TCP-") ||
+			upper == "X-PROXY-SECRET" {
+			h.Del(key)
+		}
+	}
+}
+
+func envOr(key, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func main() {
+	listenAddr := envOr("PROXY_LISTEN_ADDR", ":8443")
+	upstreamRaw := envOr("UPSTREAM_URL", "http://127.0.0.1:3000")
+	p0fSocket := envOr("P0F_SOCKET_PATH", "/var/run/p0f.sock")
+	synCaptureMode := envOr("TCP_SYN_CAPTURE", "auto")
+	sharedSecret := strings.TrimSpace(os.Getenv("PROXY_SHARED_SECRET"))
+	certFile := strings.TrimSpace(os.Getenv("TLS_CERT_FILE"))
+	keyFile := strings.TrimSpace(os.Getenv("TLS_KEY_FILE"))
+	selfSigned := strings.EqualFold(strings.TrimSpace(os.Getenv("TLS_SELF_SIGNED")), "true")
+
+	upstreamURL, err := url.Parse(upstreamRaw)
+	if err != nil {
+		log.Fatalf("invalid UPSTREAM_URL: %v", err)
+	}
+
+	var cert tls.Certificate
+	if certFile != "" && keyFile != "" {
+		cert, err = tls.LoadX509KeyPair(certFile, keyFile)
+		if err != nil {
+			log.Fatalf("failed loading TLS cert/key: %v", err)
+		}
+	} else if selfSigned {
+		cert, err = generateSelfSignedCert()
+		if err != nil {
+			log.Fatalf("failed generating self-signed cert: %v", err)
+		}
+		log.Println("WARN: running with auto-generated self-signed TLS certificate")
+	} else {
+		log.Fatal("TLS_CERT_FILE + TLS_KEY_FILE or TLS_SELF_SIGNED=true is required")
+	}
+
+	tlsCfg := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+		NextProtos:   []string{"h2", "http/1.1"},
+	}
+
+	cache := newSynCache()
+	stopSyn := startSynCapture(listenAddr, synCaptureMode, cache)
+	defer stopSyn()
+
+	rp := httputil.NewSingleHostReverseProxy(upstreamURL)
+	origDirector := rp.Director
+	rp.Director = func(req *http.Request) {
+		origDirector(req)
+		// Довірені адреси формуємо заново з TCP-з'єднання: клієнтські
+		// X-Forwarded-For / X-Real-IP / CF-Connecting-IP не пропускаємо.
+		req.Header.Del("X-Real-IP")
+		req.Header.Del("CF-Connecting-IP")
+		req.Header.Del("Forwarded")
+		if host, _, err := net.SplitHostPort(req.RemoteAddr); err == nil {
+			req.Header.Set("X-Real-IP", host)
+		}
+		applyFingerprintHeaders(req, sharedSecret)
+	}
+	// ReverseProxy дописує X-Forwarded-For з RemoteAddr; попереднє значення
+	// від клієнта прибираємо, щоб ланцюг починався з перевіреної адреси.
+	baseHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Del("X-Forwarded-For")
+		rp.ServeHTTP(w, r)
+	})
+
+	tcpLn, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		log.Fatalf("failed listening on %s: %v", listenAddr, err)
+	}
+
+	handler := fingerprintHandler(baseHandler)
+	h1Ln := newChanListener(tcpLn.Addr())
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			if tc, ok := c.(*trackedConn); ok {
+				return context.WithValue(ctx, connCtxKey{}, tc.fp)
+			}
+			return ctx
+		},
+	}
+
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
+
+	cs := &connServer{
+		tlsConfig: tlsCfg,
+		p0fSocket: p0fSocket,
+		synCache:  cache,
+		handler:   handler,
+		h1Server:  srv,
+		h1Ln:      h1Ln,
+		h2Server:  &http2.Server{IdleTimeout: 120 * time.Second},
+		baseCtx:   baseCtx,
+		h2Conns:   make(map[net.Conn]struct{}),
+	}
+
+	go func() {
+		if err := srv.Serve(h1Ln); err != nil && err != http.ErrServerClosed && err != net.ErrClosed {
+			log.Printf("http/1.1 server error: %v", err)
+		}
+	}()
+
+	go func() {
+		log.Printf("antidetect Go TLS/H2/JA4H/JA4T inspector listening on %s -> %s", listenAddr, upstreamRaw)
+		if err := cs.serve(tcpLn); err != nil && !strings.Contains(err.Error(), "use of closed network connection") {
+			log.Fatalf("server error: %v", err)
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	<-stop
+
+	_ = tcpLn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(ctx)
+	cs.closeH2Conns()
+	cancelBase()
+}

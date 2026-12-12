@@ -1,0 +1,79 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      - AUTH_EMAIL=${AUTH_EMAIL}
+      - AUTH_PASSWORD=${AUTH_PASSWORD}
+      - AUTH_SECRET=${AUTH_SECRET}
+      - AUTH_SESSION_TTL_HOURS=${AUTH_SESSION_TTL_HOURS:-168}
+      - AUTH_COOKIE_SECURE=${AUTH_COOKIE_SECURE:-auto}
+      - SUB2API_BASE_URL=${SUB2API_BASE_URL}
+      - SUB2API_API_KEY=${SUB2API_API_KEY}
+      - SUB2API_MODEL=${SUB2API_MODEL:-astra 6.3}
+      - SUB2API_TIMEOUT_MS=${SUB2API_TIMEOUT_MS:-60000}
+      - PROXY_SHARED_SECRET=${PROXY_SHARED_SECRET:?PROXY_SHARED_SECRET is required}
+      - MAXMIND_CITY_DB_PATH=${MAXMIND_CITY_DB_PATH:-/app/data/GeoLite2-City.mmdb}
+      - MAXMIND_ASN_DB_PATH=${MAXMIND_ASN_DB_PATH:-/app/data/GeoLite2-ASN.mmdb}
+      - IPAPI_IS_KEY=${IPAPI_IS_KEY:-}
+      - IPINFO_TOKEN=${IPINFO_TOKEN:-}
+      - IPQS_API_KEY=${IPQS_API_KEY:-}
+      - IP_API_COM_ENABLED=${IP_API_COM_ENABLED:-false}
+      - NETWORK_PROBE_URL=${NETWORK_PROBE_URL:-}
+      - DNS_PROBE_DOMAIN=${DNS_PROBE_DOMAIN:-}
+      - DNS_PROBE_RESULT_URL=${DNS_PROBE_RESULT_URL:-}
+      - BUILD_VERSION=${BUILD_VERSION:-}
+    volumes:
+      - ./data:/app/data:ro
+    # Next.js доступний лише всередині мережі compose: увесь зовнішній трафік іде через
+    # Go-проксі, інакше відбитки TLS/TCP не знімаються, а X-Real-IP можна підробити.
+    expose:
+      - "3000"
+
+  proxy:
+    build:
+      context: ./proxy
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - app
+    environment:
+      - PROXY_LISTEN_ADDR=:8443
+      - UPSTREAM_URL=http://app:3000
+      - PROXY_SHARED_SECRET=${PROXY_SHARED_SECRET:?PROXY_SHARED_SECRET is required}
+      - TLS_CERT_FILE=${TLS_CERT_FILE:-}
+      - TLS_KEY_FILE=${TLS_KEY_FILE:-}
+      - TLS_SELF_SIGNED=${TLS_SELF_SIGNED:-true}
+      - P0F_SOCKET_PATH=/var/run/p0f/p0f.sock
+      - TCP_SYN_CAPTURE=${TCP_SYN_CAPTURE:-auto}
+    # Потрібно для вбудованого pure-Go пасивного TCP SYN / JA4T парсера без окремого демона p0f
+    cap_add:
+      - NET_RAW
+    volumes:
+      - p0f_run:/var/run/p0f
+      - ./certs:/certs:ro
+    ports:
+      - "8443:8443"
+
+  # Опціональний Linux VPS sidecar для пасивного TCP OS fingerprinting (p0f v3)
+  p0f:
+    image: alpine:3.21
+    profiles: ["p0f"]
+    network_mode: host
+    cap_add:
+      - NET_RAW
+      - NET_ADMIN
+    restart: unless-stopped
+    command:
+      [
+        "sh",
+        "-c",
+        "apk add --no-cache p0f && exec p0f -i any -s /var/run/p0f/p0f.sock -p 'tcp dst port 8443 or tcp dst port 443'",
+      ]
+    volumes:
+      - p0f_run:/var/run/p0f
+
+volumes:
+  p0f_run:
