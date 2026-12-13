@@ -8,7 +8,6 @@ export interface CanvasProbeData {
   solidColorNoisePixels: number;
   solidColorTotalPixels: number;
   solidDataUrlStable: boolean;
-  isBrave: boolean;
   error?: string;
 }
 
@@ -100,9 +99,12 @@ export interface OsEnvProbeData {
     outerWidth: number;
     outerHeight: number;
     devicePixelRatio: number;
+    /** Сторінка у фоновій вкладці: Chrome тоді віддає outerWidth/Height = 0. */
+    documentHidden?: boolean;
   };
   jsEngine: {
-    detectedEngine: "v8" | "spidermonkey" | "jsc" | "unknown";
+    /** other — рушій, що не є ні V8 (Chrome), ні SpiderMonkey (Firefox). */
+    detectedEngine: "v8" | "spidermonkey" | "other" | "unknown";
     evalToStringLength: number;
     errorStackStyle: "v8" | "at_symbol" | "other";
     mathHash: string;
@@ -163,8 +165,6 @@ export interface PlatformEstimateProbeData {
     appBadge: boolean;
     windowBuffer: boolean;
     mozPrefixed: boolean;
-    applePay: boolean;
-    safariGlobal: boolean;
   };
 }
 
@@ -220,16 +220,27 @@ export interface ResistanceProbeData {
   timerLastDigits: string[];
   /** Мінімальний крок performance.now(), мс. */
   timerResolutionMs?: number | null;
-  isBrave: boolean;
-  braveMode: "strict" | "standard" | "allow" | "none";
-  torLike: boolean;
-  privacyBrowser: "Brave" | "Tor Browser" | "Firefox RFP" | null;
+  /** Знижена точність таймера в Firefox (privacy.resistFingerprinting). */
+  privacyBrowser: "Firefox RFP" | null;
   extensionsBitmask: string;
   detectedExtensions: string[];
 }
 
+/**
+ * Одна й та сама сцена, прочитана різними API: getImageData у головному
+ * потоці, OffscreenCanvas у Worker і toDataURL → Image → getImageData.
+ * Детермінований шум антидетекту часто вбудовано лише в частину цих шляхів.
+ */
+export interface CanvasCrossApiProbeData {
+  mainHash: string | null;
+  workerHash: string | null;
+  roundtripHash: string | null;
+  workerError?: string;
+}
+
 export interface HardwareSubmission {
   canvas: CanvasProbeData;
+  canvasCrossApi?: CanvasCrossApiProbeData;
   webgl: WebGlGpuProbeData;
   audio: AudioProbeData;
   fontsAndRects: FontsRectsProbeData;

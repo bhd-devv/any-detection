@@ -36,8 +36,19 @@ const CAUSE_GROUPS: Record<string, string> = {
   tls_profile_anomaly: "client_tls_stack",
   http2_downgrade: "client_tls_stack",
   tls_grease_missing: "client_tls_stack",
+  // Чужий мережевий стек під UA браузера.
+  tls_stack_mismatch: "client_tls_stack",
+  tls_stack_unrecognized: "client_tls_stack",
+  tls_cipher_set_unusual: "client_tls_stack",
+  http2_settings_other_browser: "client_tls_stack",
+  http2_settings_unusual: "client_tls_stack",
+  http2_pseudo_mismatch: "client_tls_stack",
+  // TCP-з'єднання відкрила інша ОС (проксі/VPN-вузол або підміна UA).
+  tcp_ttl_os_mismatch: "tcp_os_stack",
+  tcp_options_os_mismatch: "tcp_os_stack",
   // Маршрут через проксі/VPN.
   ip_split_mismatch: "ip_route",
+  rtt_proxy_gap: "ip_route",
   webrtc_public_leak: "ip_route",
   webrtc_other_family: "ip_route",
   ip_dual_stack: "ip_route",
@@ -65,6 +76,9 @@ const LAYERS: Record<ScoreBreakdown["layer"], NetworkCategory[]> = {
   automation: ["automation_cdp", "behavior_biometrics"],
 };
 
+/** Частка перевірених правил, нижче якої шар вважається непокритим. */
+const WEAK_LAYER_SHARE = 0.5;
+
 function causeOf(check: NetworkCheck): string {
   return CAUSE_GROUPS[check.id] ?? `category:${check.category}`;
 }
@@ -83,6 +97,8 @@ export interface ScoreResult {
     unknown: number;
     total: number;
     percent: number;
+    /** Шари, де перевірено менше половини перевірок. */
+    weakLayers: Array<ScoreBreakdown["layer"]>;
   };
   causes: Array<{ cause: string; checks: string[]; penalty: number }>;
   layers: ScoreBreakdown[];
@@ -128,12 +144,22 @@ export function buildScore(checks: NetworkCheck[]): ScoreResult {
     };
   });
 
+  // Покриття за кількістю перевірок приховує випадання цілого шару: шари мають
+  // різну кількість правил, і без мережевого шару (TLS/TCP/IP) загальний відсоток
+  // лишається високим. Тому достовірність оцінюємо ще й по кожному шару.
+  const weakLayers = layers
+    .filter((l) => {
+      const total = l.problems + l.inaccuracies + l.ok + l.unknown;
+      return total > 0 && (total - l.unknown) / total < WEAK_LAYER_SHARE;
+    })
+    .map((l) => l.layer);
+
   return {
     score: Math.max(0, Math.min(100, 100 - totalPenalty)),
     calibrated: false,
-    coverage: { evaluated, unknown, total: checks.length, percent },
+    coverage: { evaluated, unknown, total: checks.length, percent, weakLayers },
     causes,
     layers,
-    lowConfidence: percent < 60,
+    lowConfidence: percent < 60 || weakLayers.length > 0,
   };
 }

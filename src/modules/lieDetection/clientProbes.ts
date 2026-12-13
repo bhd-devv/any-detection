@@ -1,5 +1,6 @@
 "use client";
 
+import { detectVersionFeatures } from "@/modules/lieDetection/versionFeatures";
 import type {
   ApiIntegrityEntry,
   HighEntropyUaData,
@@ -1585,5 +1586,6 @@ export async function runLieDetectionProbes(
     intl: collectIntlInfo(),
     navigatorUserAgent: navigator.userAgent ?? "",
     navigatorLanguages: Array.from(navigator.languages ?? []),
+    versionFeatures: detectVersionFeatures(),
   };
 }

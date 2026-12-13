@@ -27,7 +27,7 @@
 | `SUB2API_API_KEY` | Так (для AI) | — | Bearer-токен для `sub2api` |
 | `SUB2API_MODEL` | Ні | `astra 6.3` | Назва моделі в `sub2api` |
 | `SUB2API_TIMEOUT_MS` | Ні | `60000` | Таймаут AI-запитів у мілісекундах |
-| `NETWORK_PROBE_URL` | Ні | `https://tls.peet.ws/api/all` | Endpoint для збору TLS JA3/JA4, HTTP/2 Akamai FP та TCP/IP TTL/MSS |
+| `NETWORK_PROBE_URL` | Ні | — | Зовнішня TLS-проба, яку браузер викликає напряму. Підходить лише сервіс з `Access-Control-Allow-Origin` (напр. `https://check.ja3.zone/` — тільки JA3). `tls.peet.ws` CORS не віддає, тому з браузера не працює. Без проби й без Go-проксі шар TLS/HTTP2/TCP буде «бракує даних» |
 | `DNS_PROBE_DOMAIN` | Ні | — | Опціональний власний wildcard-домен для DNS Leak тесту (fallback — `bash.ws`) |
 | `DNS_PROBE_RESULT_URL` | Ні | — | URL API результатів власного DNS-сервера з плейсхолдером `{sessionId}` |
 | `IPAPI_IS_KEY` | Ні | — | Опціональний ключ для `api.ipapi.is` |
@@ -38,6 +38,10 @@
 | `BUILD_VERSION` | Ні | версія пакета | Позначка збірки у звіті та експорті |
 | `MAXMIND_CITY_DB_PATH` | Ні | — | Шлях до локальної бази `GeoLite2-City.mmdb` |
 | `MAXMIND_ASN_DB_PATH` | Ні | — | Шлях до локальної бази `GeoLite2-ASN.mmdb` |
+| `TCP_TTL_HOP_ADJUST` | Ні (Go-проксі) | `0` (`1` у compose) | Скільки хопів додати до TTL захопленого SYN. У docker-bridge ядро хоста зменшує TTL на 1 — у `docker-compose.inspector.yml` стоїть `1`; для `network_mode: host` — `0` |
+| `PROXY_LOG_FINGERPRINTS` | Ні (Go-проксі) | `false` | Логувати JA4 / Akamai H2 / TCP кожного запиту `/` і JA4 невдалих рукостискань |
+| `DIAG_TOKEN` | Ні | — | Діагностичний режим для живих прогонів (≥ 32 символи). `GET /api/diag/login?token=…&label=…` відкриває сесію на 1 год і запускає перевірку автоматично (`?diag=1`), звіт пишеться у `DIAG_SINK_DIR`. У production вимкнено, якщо не задано `DIAG_ALLOW_PRODUCTION=true` — не вмикайте на публічному сервері |
+| `DIAG_SINK_DIR` | Ні | — | Каталог для JSON-звітів діагностичного режиму |
 
 ## Локальний запуск
 
@@ -74,6 +78,18 @@ npm run build
    - Expected HTTP Status: `200`
 6. **Environment Variables**: задайте `AUTH_EMAIL`, `AUTH_PASSWORD`, `AUTH_SECRET`, `SUB2API_BASE_URL`, `SUB2API_API_KEY`, `SUB2API_MODEL=astra 6.3` (позначте як runtime variables).
 7. Запустіть деплой та після старту відкрийте дашборд і натисніть **«Перевірити AI (sub2api)»**.
+
+## Підтримувані браузери
+
+Перевірка розрахована лише на **Chrome** і **Firefox** (десктоп і Android). Для інших User-Agent (Safari, Edge, Opera, Brave, Яндекс, Samsung, iOS-браузери тощо) звіт містить одну перевірку `browser_unsupported` зі станом «бракує даних», а мережеві запити до IP-сервісів і блоки JS-аналізу пропускаються.
+
+Еталони, з якими звіряються дані (виміряно на Chrome 157 / Firefox 162, `src/modules/network/references.ts`):
+
+- **TLS-стек** — ALPS (`0x44cd`/`0x4469`) і GREASE для Chrome; `record_size_limit` + `delegated_credentials` без ALPS і GREASE для Firefox; спільний набір шифрів JA4_b `8daaf6152771`. Повний JA4 не порівнюється: кількість розширень у Chrome коливається між з'єднаннями.
+- **HTTP/2** — SETTINGS і WINDOW_UPDATE першого з'єднання та порядок псевдозаголовків.
+- **TCP SYN** — порядок опцій Windows / Linux (Android) / macOS проти ОС з User-Agent (потрібне захоплення SYN на Linux-сервері з `NET_RAW`).
+- **Версія ядра** — 16 фіч JS/CSS/Intl з версіями появи в Chrome і Firefox (`src/modules/lieDetection/versionFeatures.ts`, запас 2 версії).
+- **RTT** — RTT TCP-рукостискання з Go-проксі проти мінімального HTTP RTT з браузера (Resource Timing); великий розрив означає проміжний HTTP/SOCKS-проксі.
 
 ## Network Inspector (Етап 2: Go TLS/H2/TCP Proxy + p0f + MaxMind + Strict JSON Schema)
 

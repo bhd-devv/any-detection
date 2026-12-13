@@ -350,7 +350,7 @@ function collectIpcFloodingProtection(): IpcFloodingData {
   }
 
   if (errorMsg || applied === null) {
-    // Firefox throws at call 201 and Safari at 101: inconclusive, never a red flag
+    // Firefox throws at call 201: inconclusive, never a red flag
     return {
       supported: false,
       applied,

@@ -5,7 +5,7 @@ package main
 import "net"
 
 func extractTCPFingerprint(
-	_ net.Conn,
+	conn net.Conn,
 	remoteIP net.IP,
 	remotePort uint16,
 	p0fSocket string,
@@ -32,6 +32,8 @@ func extractTCPFingerprint(
 			fp.MTU = int(rec.MSS) + overhead
 		}
 	}
+
+	fp.RTTMicros = socketRTTMicros(conn)
 
 	if p0fRes, err := queryP0f(p0fSocket, remoteIP); err == nil && p0fRes != nil {
 		// TTL, який p0f виводить з припущеної ОС, не підставляємо як

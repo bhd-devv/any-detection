@@ -118,6 +118,13 @@ const LAYER_LABELS: Record<LayerFilter, string> = {
   automation: "шарі 2D (автоматизація)",
 };
 
+const SCORE_LAYER_LABELS: Record<string, string> = {
+  network: "2A (мережа)",
+  lie_detection: "2B (Lie Detection)",
+  hardware: "2C (графіка та залізо)",
+  automation: "2D (автоматизація)",
+};
+
 type BlockKey = "network" | "lieDetection" | "hardware" | "automation";
 type BlockState = "pending" | "done" | "error" | "timeout";
 
@@ -410,6 +417,28 @@ export function NetworkScanner({ aiConfigured, aiModel }: NetworkScannerProps) {
     untrustedCount: 0,
   });
 
+  // Діагностичний режим (?diag=1, лише коли сервер має DIAG_TOKEN): сканування
+  // стартує саме, без кліку й без автоматизації браузера, а звіт зберігається
+  // на сервері — для прогонів у справжніх Chrome і Firefox.
+  const diagModeRef = useRef(false);
+  useEffect(() => {
+    if (new URLSearchParams(window.location.search).get("diag") !== "1") return;
+    diagModeRef.current = true;
+    const timer = setTimeout(() => void runScan(), 1500);
+    return () => clearTimeout(timer);
+    // runScan навмисно не в залежностях: запуск рівно один раз після монтування.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function sendDiagReport(nextReport: NetworkAnalysisReport) {
+    const label = new URLSearchParams(window.location.search).get("label") ?? "";
+    await fetch(`/api/diag/report?label=${encodeURIComponent(label)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(nextReport),
+    }).catch(() => undefined);
+  }
+
   useEffect(() => {
     const tracker = new BehaviorTracker();
     tracker.attach();
@@ -478,6 +507,11 @@ export function NetworkScanner({ aiConfigured, aiModel }: NetworkScannerProps) {
         pointerType: (event.nativeEvent as Partial<PointerEvent>).pointerType,
       });
     }
+    await runScan();
+  }
+
+  async function runScan() {
+    const tracker = trackerRef.current;
     const behaviorSnapshot =
       tracker?.snapshot() ??
       new BehaviorTracker().snapshot();
@@ -583,6 +617,7 @@ export function NetworkScanner({ aiConfigured, aiModel }: NetworkScannerProps) {
       }
 
       setReport(nextReport);
+      if (diagModeRef.current) void sendDiagReport(nextReport);
       setReportIsStale(false);
       setCompletedAt(new Date().toISOString());
       setStage(null);
@@ -756,7 +791,15 @@ export function NetworkScanner({ aiConfigured, aiModel }: NetworkScannerProps) {
                       {report.scoring.coverage.total} перевірок (
                       {report.scoring.coverage.percent}%)
                       {report.scoring.lowConfidence && (
-                        <span className="text-amber-400"> • низька достовірність: багато даних бракує</span>
+                        <span className="text-amber-400">
+                          {" "}
+                          • низька достовірність:{" "}
+                          {report.scoring.coverage.weakLayers?.length
+                            ? `бракує даних у шарі ${report.scoring.coverage.weakLayers
+                                .map((l) => SCORE_LAYER_LABELS[l])
+                                .join(", ")}`
+                            : "багато даних бракує"}
+                        </span>
                       )}
                     </p>
                   )}

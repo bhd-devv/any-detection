@@ -78,8 +78,10 @@ export function getAiConfig(): AiConfig {
 }
 
 export function getNetworkProbeConfig(): NetworkProbeConfig {
-  const tlsProbeUrl =
-    (process.env.NETWORK_PROBE_URL ?? "").trim() || "https://tls.peet.ws/api/all";
+  // Типового зовнішнього сервісу немає: tls.peet.ws не віддає
+  // Access-Control-Allow-Origin, тому з браузера його прочитати неможливо.
+  // Основне джерело TLS/HTTP2/TCP — Go-проксі; сюди задається лише проба з CORS.
+  const tlsProbeUrl = (process.env.NETWORK_PROBE_URL ?? "").trim();
   const dnsProbeDomain = (process.env.DNS_PROBE_DOMAIN ?? "").trim();
   const dnsProbeResultUrl = (process.env.DNS_PROBE_RESULT_URL ?? "").trim();
 

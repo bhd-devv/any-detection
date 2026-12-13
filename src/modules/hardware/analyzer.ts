@@ -102,6 +102,7 @@ export function analyzeHardwareSignals(input: {
     cssSystemStyles,
     keyboardLayout,
     resistance,
+    canvasCrossApi,
   } = submission;
 
   // ---------------------------------------------------------------------------
@@ -150,7 +151,7 @@ export function analyzeHardwareSignals(input: {
       ),
     );
   } else if (canvas.solidColorNoisePixels > 0) {
-    if (claimedBrowser === "firefox" && !canvas.isBrave) {
+    if (claimedBrowser === "firefox") {
       // Firefox Fingerprinting Protection (приватні вікна / ETP Strict) штатно
       // додає сталий у межах сеансу шум Canvas.
       checks.push(
@@ -160,17 +161,6 @@ export function analyzeHardwareSignals(input: {
           "inaccuracy",
           "Шум Canvas, сумісний із захистом Firefox",
           `На суцільній заливці змінено ${canvas.solidColorNoisePixels} пікселів. У Firefox це дає вбудований Fingerprinting Protection (приватне вікно або ETP Strict), сталий у межах сеансу. Порівняйте з новим сеансом, щоб відрізнити від антидетекту.`,
-          canvasDetails,
-        ),
-      );
-    } else if (canvas.isBrave) {
-      checks.push(
-        makeCheck(
-          "canvas_brave_farbling",
-          "canvas_fp",
-          "inaccuracy",
-          "Canvas farbling (Brave Shields)",
-          `На суцільній заливці змінено ${canvas.solidColorNoisePixels} пікселів, але виявлено середовище Brave — ймовірно це вбудований захист приватності, а не антидетект.`,
           canvasDetails,
         ),
       );
@@ -192,11 +182,71 @@ export function analyzeHardwareSignals(input: {
         "canvas_ok",
         "canvas_fp",
         "ok",
-        "Canvas 2D детермінований і без штучного шуму",
-        `Обидва рендери тексту/емодзі/геометрії ідентичні (${canvas.complexHash1}), а суцільна заливка чиста (0 спотворених пікселів).`,
+        "Canvas 2D стабільний, випадкового шуму не виявлено",
+        `Обидва рендери тексту/емодзі/геометрії ідентичні (${canvas.complexHash1}), суцільна заливка чиста (0 спотворених пікселів). Це виключає лише випадковий шум і шум на заливці: детермінований шум (однаковий у межах сесії, лише на краях антиаліасингу) цей тест не відрізняє від справжнього рендеру.`,
         canvasDetails,
       ),
     );
+  }
+
+  // 1b. Одна сцена через різні API читання (детермінований шум на краях
+  // не дає різниці між двома рендерами, але часто вбудований лише в частину API).
+  if (canvasCrossApi && canvasCrossApi.mainHash) {
+    const crossDetails: NetworkCheckDetail[] = [
+      { label: "getImageData (main)", value: canvasCrossApi.mainHash },
+      {
+        label: "OffscreenCanvas (Worker)",
+        value: canvasCrossApi.workerHash ?? `— (${canvasCrossApi.workerError ?? "недоступно"})`,
+      },
+      { label: "toDataURL → Image", value: canvasCrossApi.roundtripHash ?? "—" },
+    ];
+    const workerDiff =
+      canvasCrossApi.workerHash !== null && canvasCrossApi.workerHash !== canvasCrossApi.mainHash;
+    const roundtripDiff =
+      canvasCrossApi.roundtripHash !== null &&
+      canvasCrossApi.roundtripHash !== canvasCrossApi.mainHash;
+    const firefoxNoise = claimedBrowser === "firefox" && canvas.solidColorNoisePixels > 0;
+
+    if (workerDiff || roundtripDiff) {
+      const paths = [
+        workerDiff ? "OffscreenCanvas у Worker" : null,
+        roundtripDiff ? "toDataURL → Image" : null,
+      ]
+        .filter(Boolean)
+        .join(" і ");
+      checks.push(
+        makeCheck(
+          "canvas_cross_api_mismatch",
+          "canvas_fp",
+          "inaccuracy",
+          "Та сама сцена Canvas дає різні пікселі через різні API",
+          `getImageData у головному потоці відрізняється від шляху ${paths}. ${firefoxNoise ? "У Firefox це пояснює Fingerprinting Protection (шум на заливці теж є)." : "Типово для підміни, вбудованої лише в частину API читання (детермінований шум антидетекту)."}`,
+          crossDetails,
+        ),
+      );
+    } else if (canvasCrossApi.workerHash === null && canvasCrossApi.roundtripHash === null) {
+      checks.push(
+        makeCheck(
+          "canvas_cross_api_unknown",
+          "canvas_fp",
+          "unknown",
+          "Шляхи читання Canvas не порівняно",
+          `Немає результату Worker (${canvasCrossApi.workerError ?? "недоступно"}) і PNG-циклу.`,
+          crossDetails,
+        ),
+      );
+    } else {
+      checks.push(
+        makeCheck(
+          "canvas_cross_api_ok",
+          "canvas_fp",
+          "ok",
+          "Різні API читання Canvas дають ті самі пікселі",
+          `getImageData, ${canvasCrossApi.workerHash ? "OffscreenCanvas у Worker" : ""}${canvasCrossApi.workerHash && canvasCrossApi.roundtripHash ? " і " : ""}${canvasCrossApi.roundtripHash ? "toDataURL → Image" : ""} збігаються (${canvasCrossApi.mainHash}).`,
+          crossDetails,
+        ),
+      );
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -423,29 +473,16 @@ export function analyzeHardwareSignals(input: {
     audio.analyserSilentUniqueCount !== null &&
     audio.analyserSilentUniqueCount > 1
   ) {
-    if (resistance.isBrave) {
-      checks.push(
-        makeCheck(
-          "audio_brave_strict_farbling",
-          "audio_fp",
-          "inaccuracy",
-          "Аудіо-фарблінг AnalyserNode (Brave Strict)",
-          `AnalyserNode.getFloatFrequencyData на тиші містить ${audio.analyserSilentUniqueCount} унікальних значень замість 1 (-Infinity) — характерно для Brave Shields (Strict).`,
-          audioDetails,
-        ),
-      );
-    } else {
-      checks.push(
-        makeCheck(
-          "audio_analyser_noise",
-          "audio_fp",
-          "problem",
-          "Виявлено шум у AnalyserNode.getFloatFrequencyData()",
-          `Невідрендерений AnalyserNode повернув ${audio.analyserSilentUniqueCount} унікальних значень замість одного (-Infinity) — ознака аудіо-підміни розширенням або антидетектом.`,
-          audioDetails,
-        ),
-      );
-    }
+    checks.push(
+      makeCheck(
+        "audio_analyser_noise",
+        "audio_fp",
+        "problem",
+        "Виявлено шум у AnalyserNode.getFloatFrequencyData()",
+        `Невідрендерений AnalyserNode повернув ${audio.analyserSilentUniqueCount} унікальних значень замість одного (-Infinity) — ознака аудіо-підміни розширенням або антидетектом.`,
+        audioDetails,
+      ),
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -729,11 +766,14 @@ export function analyzeHardwareSignals(input: {
     { label: "DPR / Depth", value: `${screen.devicePixelRatio} / ${screen.colorDepth}-bit` },
   ];
 
+  // У фоновій вкладці Chrome віддає outerWidth/outerHeight = 0 — це не
+  // ознака headless, тому нульові outer-розміри враховуємо лише на видимій сторінці.
+  const outerZero = screen.outerWidth <= 0 || screen.outerHeight <= 0;
+  const outerZeroExplained = outerZero && screen.documentHidden === true;
   if (
     screen.width <= 0 ||
     screen.height <= 0 ||
-    screen.outerWidth <= 0 ||
-    screen.outerHeight <= 0 ||
+    (outerZero && !outerZeroExplained) ||
     screen.availWidth > screen.width ||
     screen.availHeight > screen.height ||
     screen.devicePixelRatio <= 0
@@ -751,7 +791,8 @@ export function analyzeHardwareSignals(input: {
   } else if (
     claimedOs === "windows" &&
     ((screen.availHeight === screen.height && screen.availWidth === screen.width) ||
-      (screen.outerWidth === screen.innerWidth &&
+      (!outerZero &&
+        screen.outerWidth === screen.innerWidth &&
         screen.outerHeight === screen.innerHeight))
   ) {
     checks.push(
@@ -773,7 +814,7 @@ export function analyzeHardwareSignals(input: {
         "os_env_engine",
         "ok",
         "Геометрія екрана та вікна виглядає природно",
-        `Екран ${screen.width}×${screen.height} (avail ${screen.availWidth}×${screen.availHeight}, DPR ${screen.devicePixelRatio}).`,
+        `Екран ${screen.width}×${screen.height} (avail ${screen.availWidth}×${screen.availHeight}, DPR ${screen.devicePixelRatio}).${outerZeroExplained ? " Сторінка була у фоновій вкладці — outerWidth/Height = 0 штатні й не порівнювались." : ""}`,
         screenDetails,
       ),
     );
@@ -796,35 +837,22 @@ export function analyzeHardwareSignals(input: {
   ];
 
   const nullErr = jsEngine.nullPropertyError ?? "";
-  const isJscNullErr = /null is not an object/i.test(nullErr);
   const isV8NullErr = /Cannot read properties of null/i.test(nullErr);
   const isGeckoNullErr = /is null|can't access property/i.test(nullErr);
 
   const toSourceMismatch =
-    (jsEngine.hasToSource === true &&
-      claimedBrowser !== "firefox" &&
-      claimedBrowser !== "other") ||
-    (isJscNullErr &&
-      (claimedBrowser === "chrome" ||
-        claimedBrowser === "edge" ||
-        claimedBrowser === "firefox")) ||
-    (isV8NullErr &&
-      (claimedBrowser === "firefox" || claimedBrowser === "safari")) ||
-    (isGeckoNullErr &&
-      (claimedBrowser === "chrome" ||
-        claimedBrowser === "edge" ||
-        claimedBrowser === "safari"));
+    (jsEngine.hasToSource === true && claimedBrowser === "chrome") ||
+    (isV8NullErr && claimedBrowser === "firefox") ||
+    (isGeckoNullErr && claimedBrowser === "chrome");
 
+  // Chrome — лише V8, Firefox — лише SpiderMonkey; будь-який інший рушій
+  // (other) під заявою одного з них — підміна.
   const engineMismatch =
     toSourceMismatch ||
-    ((claimedBrowser === "chrome" || claimedBrowser === "edge") &&
-      (jsEngine.detectedEngine === "spidermonkey" ||
-        jsEngine.detectedEngine === "jsc")) ||
+    (claimedBrowser === "chrome" &&
+      (jsEngine.detectedEngine === "spidermonkey" || jsEngine.detectedEngine === "other")) ||
     (claimedBrowser === "firefox" &&
-      (jsEngine.detectedEngine === "v8" || jsEngine.detectedEngine === "jsc")) ||
-    (claimedBrowser === "safari" &&
-      (jsEngine.detectedEngine === "v8" ||
-        jsEngine.detectedEngine === "spidermonkey"));
+      (jsEngine.detectedEngine === "v8" || jsEngine.detectedEngine === "other"));
 
   if (engineMismatch) {
     checks.push(
@@ -916,7 +944,7 @@ export function analyzeHardwareSignals(input: {
     );
   } else if (
     isDesktopOs &&
-    (claimedBrowser === "chrome" || claimedBrowser === "edge") &&
+    claimedBrowser === "chrome" &&
     mediaDevices.supported &&
     mediaDevices.total === 0
   ) {
@@ -990,23 +1018,22 @@ export function analyzeHardwareSignals(input: {
       ),
     );
   } else if (
-    (claimedBrowser === "chrome" || claimedBrowser === "edge") &&
-    (platformEstimate.flags.mozPrefixed || platformEstimate.flags.safariGlobal)
+    claimedBrowser === "chrome" &&
+    platformEstimate.flags.mozPrefixed
   ) {
     checks.push(
       makeCheck(
         "features_engine_conflict",
         "os_env_engine",
         "problem",
-        "Конфлікт API рушія (Gecko/Safari прапорці в Chromium)",
-        "Заявлено Chromium-браузер, але виявлено ексклюзивні властивості Firefox (mozGetUserMedia) або Safari (window.safari).",
+        "Конфлікт API рушія (Gecko-прапорці в Chrome)",
+        "Заявлено Chrome, але виявлено ексклюзивну властивість Firefox (navigator.mozGetUserMedia).",
         platformDetails,
       ),
     );
   } else if (
     platformEstimate.isBlink &&
     platformEstimate.isSecureContext &&
-    !resistance.isBrave &&
     platformEstimate.estimatedOs &&
     platformEstimate.highestScore !== null
   ) {
@@ -1081,7 +1108,7 @@ export function analyzeHardwareSignals(input: {
       ),
     );
   } else if (
-    (claimedBrowser === "chrome" || claimedBrowser === "edge") &&
+    claimedBrowser === "chrome" &&
     !mediaCodecs.supportsH264 &&
     !mediaCodecs.supportsAac &&
     mediaCodecs.supportsVp8
@@ -1246,7 +1273,7 @@ export function analyzeHardwareSignals(input: {
   }
 
   // ---------------------------------------------------------------------------
-  // 11. Resistance (Timer Precision, Brave, Tor) & Browser Extensions
+  // 11. Resistance (Timer Precision / Firefox RFP) & Browser Extensions
   // ---------------------------------------------------------------------------
   const resDetails: NetworkCheckDetail[] = [
     {
@@ -1257,8 +1284,8 @@ export function analyzeHardwareSignals(input: {
           : "не виміряно",
     },
     {
-      label: "Privacy browser / Brave mode",
-      value: `${resistance.privacyBrowser ?? "немає"} / ${resistance.braveMode}`,
+      label: "Режим приватності",
+      value: resistance.privacyBrowser ?? "немає",
     },
     {
       label: "Розширення (DOM bitmask)",
@@ -1268,9 +1295,9 @@ export function analyzeHardwareSignals(input: {
 
   if (resistance.timerPrecisionReduced) {
     // Знижена точність — технічний параметр. Суперечністю вона є лише для
-    // Chrome, де такого режиму немає; у Firefox/Tor це штатний RFP і
+    // Chrome, де такого режиму немає; у Firefox це штатний RFP і
     // можливе пояснення інших розбіжностей.
-    const isChromeClaim = claimedBrowser === "chrome" || claimedBrowser === "edge";
+    const isChromeClaim = claimedBrowser === "chrome";
     checks.push(
       makeCheck(
         "resistance_privacy_mode",
@@ -1278,19 +1305,8 @@ export function analyzeHardwareSignals(input: {
         isChromeClaim ? "inaccuracy" : "ok",
         isChromeClaim
           ? "Знижена точність таймера в Chromium"
-          : "Знижена точність таймера (Firefox RFP / Tor)",
-        `Мінімальний крок performance.now() ≈ ${resistance.timerResolutionMs} мс. ${isChromeClaim ? "Chromium не має штатного режиму з такою точністю — можливе втручання в таймери." : "Відповідає privacy.resistFingerprinting / Tor Browser; враховуйте як пояснення інших розбіжностей."}`,
-        resDetails,
-      ),
-    );
-  } else if (resistance.isBrave && resistance.braveMode === "strict") {
-    checks.push(
-      makeCheck(
-        "resistance_brave_strict",
-        "os_env_engine",
-        "inaccuracy",
-        "Активний захист приватності Brave Shields (Strict)",
-        "Браузер Brave працює в режимі максимального фарблінгу (Strict), що може змінювати Canvas/Audio метрики.",
+          : "Знижена точність таймера (Firefox RFP)",
+        `Мінімальний крок performance.now() ≈ ${resistance.timerResolutionMs} мс. ${isChromeClaim ? "Chromium не має штатного режиму з такою точністю — можливе втручання в таймери." : "Відповідає privacy.resistFingerprinting у Firefox; враховуйте як пояснення інших розбіжностей."}`,
         resDetails,
       ),
     );
@@ -1314,7 +1330,7 @@ export function analyzeHardwareSignals(input: {
         "os_env_engine",
         "ok",
         "Анти-трекінг таймери та проксі-розширення не зафіксовані",
-        `Точність таймера стандартна (${resistance.timerElapsedMs} мс), прихованих антидетект-режимів приватності не виявлено${resistance.detectedExtensions.length > 0 ? ` (звичайні розширення: ${resistance.detectedExtensions.join(", ")})` : ""}.`,
+        `${resistance.timerResolutionMs != null ? `Мінімальний крок performance.now() — ${resistance.timerResolutionMs} мс (стандартна точність)` : "Крок таймера не виміряно"}, прихованих антидетект-режимів приватності не виявлено${resistance.detectedExtensions.length > 0 ? ` (звичайні розширення: ${resistance.detectedExtensions.join(", ")})` : ""}.`,
         resDetails,
       ),
     );

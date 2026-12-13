@@ -424,7 +424,7 @@ export function analyzeAutomationSignals(input: {
   if (
     headlessEnv.userAgentDataFullBrands.includes("Chromium") &&
     !headlessEnv.userAgentDataFullBrands.some((b) =>
-      /Google Chrome|Microsoft Edge|Opera|Brave|Vivaldi/i.test(b),
+      /Google Chrome/i.test(b),
     )
   ) {
     softHeadlessReasons.push(

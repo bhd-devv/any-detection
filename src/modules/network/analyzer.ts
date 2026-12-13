@@ -8,6 +8,14 @@ import {
 } from "@/modules/network/canonical";
 import { parsePlatformHint, parseUserAgentSummary } from "@/modules/network/normalize";
 import { buildScore } from "@/modules/network/scoring";
+import {
+  BROWSER_JA4_CIPHER_HASH,
+  H2_REFERENCES,
+  classifyH2Settings,
+  classifyTcpOptions,
+  classifyTlsStack,
+  tcpFamilyOfClaimedOs,
+} from "@/modules/network/references";
 import type {
   CheckSeverity,
   ClientContext,
@@ -197,7 +205,7 @@ export function analyzeNetworkSignals(
     clientContext.userAgent || httpUserAgent,
     clientContext.uaPlatform || httpSecChUaPlatform,
   );
-  const isKnownBrowser = uaSummary.browser !== "other";
+  const isKnownBrowser = uaSummary.browser !== "unsupported";
 
   // ---------------------------------------------------------------------------
   // 1. TLS (JA3 / JA4)
@@ -318,9 +326,7 @@ export function analyzeNetworkSignals(
         ),
       );
     } else if (
-      (uaSummary.browser === "chrome" ||
-        uaSummary.browser === "edge" ||
-        uaSummary.browser === "safari") &&
+      uaSummary.browser === "chrome" &&
       tls.hasGrease === false
     ) {
       checks.push(
@@ -340,8 +346,77 @@ export function analyzeNetworkSignals(
           "tls",
           "ok",
           "Параметри ClientHello без аномалій",
-          `Порівняно: ALPN, кількість шифрів/розширень${tls.hasGrease !== null ? ", GREASE" : ""}. JA4: ${tls.ja4 ?? "—"}. Відповідність JA4 конкретній версії браузера не перевіряється.`,
+          `Порівняно: ALPN, кількість шифрів/розширень${tls.hasGrease !== null ? ", GREASE" : ""}. JA4: ${tls.ja4 ?? "—"}.`,
           tlsDetails,
+        ),
+      );
+    }
+  }
+
+  // Еталон TLS-стеку: маркери BoringSSL (Chrome) / NSS (Firefox) у JA4_r і
+  // спільний для обох браузерний набір шифрів (JA4_b).
+  if (tlsH2Tcp.probeSource !== "unavailable" && isKnownBrowser) {
+    const claimed = uaSummary.browser as "chrome" | "firefox";
+    const stack = classifyTlsStack(tls.ja4Raw, tls.hasGrease);
+    const cipherHash = tls.ja4?.split("_")[1] ?? null;
+    const stackDetails: NetworkCheckDetail[] = [
+      ...tlsDetails,
+      { label: "JA4_r", value: tls.ja4Raw ?? "невідомо" },
+      { label: "Маркери стеку", value: stack?.markers.join(", ") || "немає" },
+    ];
+    if (!stack) {
+      checks.push(
+        makeCheck(
+          "tls_stack_unknown",
+          "tls",
+          "unknown",
+          "Склад розширень ClientHello невідомий",
+          "Немає JA4_r (сирого списку розширень) — TLS-стек з еталоном Chrome/Firefox не звірено.",
+          stackDetails,
+        ),
+      );
+    } else if (stack.stack && stack.stack !== claimed) {
+      checks.push(
+        makeCheck(
+          "tls_stack_mismatch",
+          "tls",
+          "problem",
+          `TLS-стек ${stack.stack === "chrome" ? "Chrome" : "Firefox"} під User-Agent ${claimed === "chrome" ? "Chrome" : "Firefox"}`,
+          `ClientHello містить маркери ${stack.stack === "chrome" ? "BoringSSL/Chrome" : "NSS/Firefox"} (${stack.markers.join(", ")}), а заявлено ${claimed}. Мережевий стек належить іншому браузеру.`,
+          stackDetails,
+        ),
+      );
+    } else if (!stack.stack) {
+      checks.push(
+        makeCheck(
+          "tls_stack_unrecognized",
+          "tls",
+          "inaccuracy",
+          "ClientHello не схожий ні на Chrome, ні на Firefox",
+          `У розширеннях немає ні ALPS (Chrome), ні пари record_size_limit + delegated_credentials (Firefox). Так виглядають інші TLS-бібліотеки (Go, Python, OpenSSL) або сильно змінений профіль.`,
+          stackDetails,
+        ),
+      );
+    } else if (cipherHash && cipherHash !== BROWSER_JA4_CIPHER_HASH) {
+      checks.push(
+        makeCheck(
+          "tls_cipher_set_unusual",
+          "tls",
+          "inaccuracy",
+          "Набір шифрів відрізняється від еталонного",
+          `JA4_b = ${cipherHash}, для актуальних Chrome і Firefox — ${BROWSER_JA4_CIPHER_HASH}. Можлива корпоративна політика шифрів або інша TLS-бібліотека з браузерними розширеннями.`,
+          stackDetails,
+        ),
+      );
+    } else {
+      checks.push(
+        makeCheck(
+          "tls_stack_ok",
+          "tls",
+          "ok",
+          `TLS-стек відповідає ${claimed === "chrome" ? "Chrome" : "Firefox"}`,
+          `Маркери: ${stack.markers.join(", ")}; JA4_b ${cipherHash ?? "—"} збігається з еталоном. curl-impersonate та подібні інструменти відтворюють і це — перевірка відсікає лише чужі TLS-стеки.`,
+          stackDetails,
         ),
       );
     }
@@ -438,13 +513,11 @@ export function analyzeNetworkSignals(
   } else if (http.pseudoHeaderOrder) {
     const order = http.pseudoHeaderOrder.toLowerCase();
     const expectedOrder =
-      uaSummary.browser === "chrome" || uaSummary.browser === "edge"
+      uaSummary.browser === "chrome"
         ? ["m,a,s,p"]
         : uaSummary.browser === "firefox"
           ? ["m,p,a,s"]
-          : uaSummary.browser === "safari"
-            ? ["m,s,p,a", "m,s,a,p"]
-            : null;
+          : null;
 
     if (!expectedOrder) {
       checks.push(
@@ -475,7 +548,7 @@ export function analyzeNetworkSignals(
           "http_protocol",
           "ok",
           "Порядок псевдозаголовків HTTP/2 відповідає браузеру",
-          `Порядок ${order} збігається з очікуваним для ${uaSummary.browser}. Інші параметри SETTINGS з еталоном не порівнюються.`,
+          `Порядок ${order} збігається з очікуваним для ${uaSummary.browser}.`,
           httpDetails,
         ),
       );
@@ -491,6 +564,55 @@ export function analyzeNetworkSignals(
         httpDetails,
       ),
     );
+  }
+
+  // Еталон SETTINGS / WINDOW_UPDATE першого HTTP/2-з'єднання.
+  if (http.settings && isKnownBrowser && connProto !== "h3") {
+    const claimed = uaSummary.browser as "chrome" | "firefox";
+    const observedFamily = classifyH2Settings(
+      http.settings,
+      http.windowUpdate !== null ? String(http.windowUpdate) : null,
+    );
+    const ref = H2_REFERENCES[claimed];
+    const h2RefDetails: NetworkCheckDetail[] = [
+      ...httpDetails,
+      { label: "SETTINGS (факт.)", value: http.settings },
+      { label: "SETTINGS (еталон)", value: `${ref.settings} | ${ref.windowUpdate}` },
+    ];
+    if (observedFamily === claimed) {
+      checks.push(
+        makeCheck(
+          "http2_settings_ok",
+          "http_protocol",
+          "ok",
+          "HTTP/2 SETTINGS відповідають еталону",
+          `SETTINGS і WINDOW_UPDATE збігаються з ${claimed === "chrome" ? "Chrome" : "Firefox"}.`,
+          h2RefDetails,
+        ),
+      );
+    } else if (observedFamily) {
+      checks.push(
+        makeCheck(
+          "http2_settings_other_browser",
+          "http_protocol",
+          "problem",
+          "HTTP/2 SETTINGS належать іншому браузеру",
+          `SETTINGS (${http.settings} | ${http.windowUpdate ?? "?"}) — еталон ${observedFamily === "chrome" ? "Chrome" : "Firefox"}, а заявлено ${claimed}.`,
+          h2RefDetails,
+        ),
+      );
+    } else {
+      checks.push(
+        makeCheck(
+          "http2_settings_unusual",
+          "http_protocol",
+          "inaccuracy",
+          "HTTP/2 SETTINGS не збігаються з еталоном",
+          `Отримано ${http.settings} | ${http.windowUpdate ?? "?"}, очікується ${ref.settings} | ${ref.windowUpdate}. Так поводяться HTTP-клієнти не з браузера або проміжні проксі з власним HTTP/2.`,
+          h2RefDetails,
+        ),
+      );
+    }
   }
 
   // JA4H оцінюємо лише тоді, коли він належить саме цьому запиту.
@@ -647,6 +769,104 @@ export function analyzeNetworkSignals(
           tcpDetails,
         ),
       );
+    }
+
+    // Порядок TCP-опцій SYN — підпис мережевого стеку ОС, незалежний від TTL.
+    const optionsFamily = classifyTcpOptions(tcpIp.tcpOptions);
+    const claimedFamily = tcpFamilyOfClaimedOs(uaSummary.os);
+    if (!tcpIp.tcpOptions) {
+      checks.push(
+        makeCheck(
+          "tcp_options_unknown",
+          "tcp_ip",
+          "unknown",
+          "TCP-опції SYN не виміряно",
+          "Немає захопленого SYN цього з'єднання — порядок опцій з ОС не звірено.",
+          tcpDetails,
+        ),
+      );
+    } else if (!optionsFamily || !claimedFamily) {
+      checks.push(
+        makeCheck(
+          "tcp_options_unclassified",
+          "tcp_ip",
+          "unknown",
+          "Порядок TCP-опцій не класифіковано",
+          `Опції ${tcpIp.tcpOptions} не збігаються з еталонами Windows/Linux/macOS або заявлену ОС не визначено.`,
+          tcpDetails,
+        ),
+      );
+    } else if (optionsFamily !== claimedFamily) {
+      checks.push(
+        makeCheck(
+          "tcp_options_os_mismatch",
+          "tcp_ip",
+          "problem",
+          "Порядок TCP-опцій SYN не відповідає заявленій ОС",
+          `Опції ${tcpIp.tcpOptions} — підпис ${optionsFamily}, а заявлено ${uaSummary.os}. TCP-з'єднання відкрила інша ОС: проксі/VPN-вузол або підмінений User-Agent.`,
+          tcpDetails,
+        ),
+      );
+    } else {
+      checks.push(
+        makeCheck(
+          "tcp_options_ok",
+          "tcp_ip",
+          "ok",
+          "Порядок TCP-опцій відповідає заявленій ОС",
+          `Опції ${tcpIp.tcpOptions} — підпис ${optionsFamily}.`,
+          tcpDetails,
+        ),
+      );
+    }
+
+    // RTT: TCP-рукостискання (сервер ↔ той, хто відкрив TCP) проти HTTP RTT з
+    // браузера (браузер ↔ сервер). Для HTTP/SOCKS-проксі перше — до вихідного
+    // вузла, друге — повний шлях через проксі, тож розрив виходить великим.
+    const tcpRtt = tcpIp.rttMs ?? null;
+    const httpRtt = clientContext.httpRttMs ?? null;
+    const rttDetails: NetworkCheckDetail[] = [
+      { label: "TCP RTT (сервер)", value: tcpRtt !== null ? `${tcpRtt} мс` : "невідомо" },
+      { label: "HTTP RTT (браузер, мін.)", value: httpRtt !== null ? `${httpRtt} мс` : "невідомо" },
+    ];
+    if (tcpRtt === null || httpRtt === null) {
+      checks.push(
+        makeCheck(
+          "rtt_unknown",
+          "tcp_ip",
+          "unknown",
+          "RTT не порівняно",
+          tcpRtt === null
+            ? "Проксі не передав RTT TCP-рукостискання."
+            : "Браузер не дав Resource Timing для HTTP RTT.",
+          rttDetails,
+        ),
+      );
+    } else {
+      const gap = httpRtt - tcpRtt;
+      if (gap > Math.max(RTT_GAP_MIN_MS, tcpRtt * 2)) {
+        checks.push(
+          makeCheck(
+            "rtt_proxy_gap",
+            "tcp_ip",
+            "inaccuracy",
+            "Браузер значно далі від сервера, ніж TCP-вузол",
+            `HTTP RTT з браузера ${httpRtt} мс, а RTT TCP-рукостискання ${tcpRtt} мс (розрив ${gap.toFixed(1)} мс). TCP-з'єднання відкрив проміжний вузол (HTTP/SOCKS-проксі), ближчий до сервера. Корпоративні проксі дають те саме.`,
+            rttDetails,
+          ),
+        );
+      } else {
+        checks.push(
+          makeCheck(
+            "rtt_ok",
+            "tcp_ip",
+            "ok",
+            "RTT браузера узгоджується з TCP",
+            `HTTP RTT ${httpRtt} мс проти TCP RTT ${tcpRtt} мс — проміжного вузла з окремим TCP-з'єднанням не видно.`,
+            rttDetails,
+          ),
+        );
+      }
     }
 
     // MTU — характеристика маршруту, а не доказ підміни.
@@ -1227,6 +1447,22 @@ export function analyzeNetworkSignals(
   // ---------------------------------------------------------------------------
   // Групування та оцінка
   // ---------------------------------------------------------------------------
+  // Підтримуються лише Chrome і Firefox: для іншого браузера правила,
+  // відкалібровані під ці два рушії, не застосовуються взагалі.
+  if (!isKnownBrowser) {
+    checks.length = 0;
+    checks.push(
+      makeCheck(
+        "browser_unsupported",
+        "headers_js_api",
+        "unknown",
+        "Браузер не підтримується",
+        "Інспектор перевіряє лише Google Chrome і Mozilla Firefox (настільні). Для цього браузера перевірки не виконуються.",
+        [{ label: "User-Agent", value: clientContext.userAgent || httpUserAgent || "—" }],
+      ),
+    );
+  }
+
   const problems = checks.filter((c) => c.severity === "problem");
   const inaccuracies = checks.filter((c) => c.severity === "inaccuracy");
   const ok = checks.filter((c) => c.severity === "ok");
@@ -1274,7 +1510,10 @@ export function analyzeNetworkSignals(
   };
 }
 
-export const RULES_VERSION = "2026.12.12-1";
+/** Мінімальний розрив HTTP RTT − TCP RTT, з якого він вважається суттєвим. */
+const RTT_GAP_MIN_MS = 40;
+
+export const RULES_VERSION = "2026.12.13-2";
 
 function formatOffset(minutes: number | null): string {
   if (minutes === null || !Number.isFinite(minutes)) return "?";

@@ -104,26 +104,21 @@ export function parseUserAgentSummary(
 ): UserAgentSummary {
   const lower = ua.toLowerCase();
 
-  let browser: ClaimedBrowser = "other";
+  let browser: ClaimedBrowser = "unsupported";
   let browserVersion: number | null = null;
 
-  const edgMatch = ua.match(/Edg(?:A|iOS)?\/(\d+)/);
-  const ffMatch = ua.match(/(?:Firefox|FxiOS)\/(\d+)/);
-  const chromeMatch = ua.match(/(?:Chrome|CriOS)\/(\d+)/);
-  const safariMatch = ua.match(/Version\/(\d+).*Safari\//);
+  // Лише Chrome (Blink) і Firefox (Gecko). Браузери, що додають власний токен
+  // до UA Chromium, та iOS-обгортки на WebKit (CriOS/FxiOS) не підтримуються.
+  const foreignToken = /\b(?:Edg|EdgA|EdgiOS|OPR|Opera|YaBrowser|SamsungBrowser|CriOS|FxiOS|UCBrowser)\//.test(ua);
+  const ffMatch = ua.match(/\bFirefox\/(\d+)/);
+  const chromeMatch = ua.match(/\bChrome\/(\d+)/);
 
-  if (edgMatch) {
-    browser = "edge";
-    browserVersion = Number(edgMatch[1]);
-  } else if (ffMatch) {
+  if (!foreignToken && ffMatch) {
     browser = "firefox";
     browserVersion = Number(ffMatch[1]);
-  } else if (chromeMatch) {
+  } else if (!foreignToken && chromeMatch) {
     browser = "chrome";
     browserVersion = Number(chromeMatch[1]);
-  } else if (safariMatch || (lower.includes("safari/") && !lower.includes("chrome"))) {
-    browser = "safari";
-    browserVersion = safariMatch ? Number(safariMatch[1]) : null;
   }
 
   let os: ClaimedOs = "other";
@@ -160,7 +155,7 @@ function parseTcpOsHint(raw: string | null): InferredTcpOs | null {
   return null;
 }
 
-function secretsEqual(a: string, b: string): boolean {
+export function secretsEqual(a: string, b: string): boolean {
   const ba = Buffer.from(a);
   const bb = Buffer.from(b);
   return ba.length === bb.length && timingSafeEqual(ba, bb);
@@ -242,6 +237,22 @@ function parseJa4Details(ja4: string | null): {
   return { version, alpn, ciphersCount, extensionsCount };
 }
 
+const JA3_STRING = /^\d+,[\d-]*,[\d-]*,[\d-]*,[\d-]*$/;
+
+/** Кількість шифрів і розширень з рядка JA3 (без GREASE — як у JA4). */
+function parseJa3Counts(ja3Text: string | null): {
+  ciphers: number | null;
+  extensions: number | null;
+} {
+  if (!ja3Text || !JA3_STRING.test(ja3Text)) return { ciphers: null, extensions: null };
+  const parts = ja3Text.split(",");
+  const count = (field: string | undefined) =>
+    (field ?? "")
+      .split("-")
+      .filter((t) => t !== "" && !GREASE_DECIMAL_SET.has(t)).length;
+  return { ciphers: count(parts[1]), extensions: count(parts[2]) };
+}
+
 function detectGrease(
   ja3Text: string | null,
   ciphersArr: unknown[] | null,
@@ -273,7 +284,9 @@ function detectGrease(
         return true;
       }
     }
-    return false;
+    // Стандартний JA3 вилучає GREASE, тож його відсутність у рядку JA3
+    // нічого не доводить.
+    return null;
   }
   return ciphersArr || extensionsArr ? false : null;
 }
@@ -355,6 +368,7 @@ export function normalizeTlsProbePayload(
   const hdrTcpSource = proxyTrusted
     ? asString(proxyHeaders.get("x-tcp-source"))
     : null;
+  const hdrRttUs = proxyTrusted ? asNumber(proxyHeaders.get("x-tcp-rtt-us")) : null;
 
   // Зовнішня проба — незалежне спостереження; парсимо її завжди, навіть коли
   // є дані від проксі, щоб не втрачати адресу проби.
@@ -420,6 +434,7 @@ export function normalizeTlsProbePayload(
         p0f: hdrP0f,
         ja4t: hdrJa4t,
         tcpOptions: hdrTcpOptions,
+        rttMs: hdrRttUs !== null && hdrRttUs > 0 ? Number((hdrRttUs / 1000).toFixed(1)) : null,
       },
     };
   }
@@ -492,13 +507,20 @@ function parseExternalProbe(
   const probeIp = canonicalizeIp(stripIpPort(asString(raw.ip)))?.ip ?? stripIpPort(asString(raw.ip));
   const ja4 = asString(tlsObj?.ja4) ?? asString(raw.ja4);
   const ja4Raw = asString(tlsObj?.ja4_r) ?? asString(raw.ja4_r);
+  // Проби, що віддають лише JA3 (напр. check.ja3.zone: { hash, fingerprint }).
+  const rawFingerprint = asString(raw.fingerprint);
   const ja3Text =
     asString(tlsObj?.ja3) ??
     asString(tlsObj?.ja3_string) ??
-    asString(raw.ja3_text);
+    asString(raw.ja3_text) ??
+    (rawFingerprint && JA3_STRING.test(rawFingerprint) ? rawFingerprint : null);
+  const ja3Counts = parseJa3Counts(ja3Text);
   const ja3Hash =
     asString(tlsObj?.ja3_hash) ??
     asString(raw.ja3) ??
+    (ja3Text === rawFingerprint && /^[a-f0-9]{32}$/i.test(asString(raw.hash) ?? "")
+      ? asString(raw.hash)
+      : null) ??
     (ja3Text && /^[a-f0-9]{32}$/i.test(ja3Text) ? ja3Text : null);
   const peetprint = asString(tlsObj?.peetprint) ?? asString(raw.peetprint);
 
@@ -581,10 +603,12 @@ function parseExternalProbe(
       ja4Raw,
       peetprint,
       alpn,
-      ciphersCount: ciphersArr ? ciphersArr.length : ja4Info.ciphersCount,
+      ciphersCount: ciphersArr
+        ? ciphersArr.length
+        : (ja4Info.ciphersCount ?? ja3Counts.ciphers),
       extensionsCount: extensionsArr
         ? extensionsArr.length
-        : ja4Info.extensionsCount,
+        : (ja4Info.extensionsCount ?? ja3Counts.extensions),
       hasGrease: detectGrease(ja3Text, ciphersArr, extensionsArr),
     },
     http: {

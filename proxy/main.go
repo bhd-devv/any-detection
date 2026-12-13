@@ -151,6 +151,10 @@ func (cs *connServer) handle(raw net.Conn) {
 	err := tlsConn.HandshakeContext(hsCtx)
 	cancel()
 	if err != nil {
+		if logFingerprints && tlsFP != nil {
+			log.Printf("FP handshake-failed remote=%s ja4=%s ja3=%s alpn=%s err=%v",
+				raw.RemoteAddr(), tlsFP.JA4, tlsFP.JA3, tlsFP.ALPN, err)
+		}
 		_ = tlsConn.Close()
 		return
 	}
@@ -201,8 +205,25 @@ func (cs *connServer) closeH2Conns() {
 func fingerprintHandler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if fp, ok := r.Context().Value(connCtxKey{}).(*ConnFingerprint); ok && fp != nil && fp.H2Snooper != nil {
-			if reqFP := fp.H2Snooper.Lookup(r.Method, r.RequestURI); reqFP != nil {
+			reqFP := fp.H2Snooper.Lookup(r.Method, r.RequestURI)
+			if reqFP != nil {
 				r = r.WithContext(context.WithValue(r.Context(), reqCtxKey{}, reqFP))
+			}
+			if logFingerprints && r.URL.Path == "/" {
+				akamai := ""
+				if h2 := fp.H2Snooper.Fingerprint(); h2 != nil {
+					akamai = h2.AkamaiFP
+				}
+				ja4, ja3 := "", ""
+				if fp.TLS != nil {
+					ja4, ja3 = fp.TLS.JA4, fp.TLS.JA3
+				}
+				ja4h := ""
+				if reqFP != nil {
+					ja4h = reqFP.JA4H
+				}
+				log.Printf("FP request proto=%s ja4=%s ja3=%s akamai=%q ja4h=%s rtt_us=%d tcp_opts=%s ua=%q",
+					r.Proto, ja4, ja3, akamai, ja4h, fp.TCP.RTTMicros, fp.TCP.Options, r.UserAgent())
 			}
 		}
 		next.ServeHTTP(w, r)
@@ -289,7 +310,17 @@ func applyFingerprintHeaders(req *http.Request, sharedSecret string) {
 		req.Header.Set("X-TCP-IP-VERSION", strconv.Itoa(fp.TCP.IPVersion))
 	}
 	if fp.TCP.TTL > 0 {
-		req.Header.Set("X-TCP-TTL", strconv.Itoa(fp.TCP.TTL))
+		ttl := fp.TCP.TTL
+		// У мостовій мережі Docker хост пересилає SYN у контейнер і зменшує
+		// TTL на 1; TCP_TTL_HOP_ADJUST повертає спостережене значення.
+		if strings.HasPrefix(fp.TCP.Source, "syn_exact") && ttlHopAdjust > 0 {
+			ttl += ttlHopAdjust
+			req.Header.Set("X-TCP-TTL-ADJUST", strconv.Itoa(ttlHopAdjust))
+		}
+		req.Header.Set("X-TCP-TTL", strconv.Itoa(ttl))
+	}
+	if fp.TCP.RTTMicros > 0 {
+		req.Header.Set("X-TCP-RTT-US", strconv.Itoa(fp.TCP.RTTMicros))
 	}
 	if fp.TCP.MSS > 0 {
 		req.Header.Set("X-TCP-MSS", strconv.Itoa(fp.TCP.MSS))
@@ -362,6 +393,13 @@ func stripUntrustedHeaders(h http.Header) {
 	}
 }
 
+// ttlHopAdjust — кількість хопів між мережевим інтерфейсом хоста та
+// контейнером (TCP_TTL_HOP_ADJUST; 1 для мостової мережі Docker).
+var ttlHopAdjust int
+
+// logFingerprints — журналювати відбитки кожного запиту (PROXY_LOG_FINGERPRINTS).
+var logFingerprints bool
+
 func envOr(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
@@ -378,6 +416,10 @@ func main() {
 	certFile := strings.TrimSpace(os.Getenv("TLS_CERT_FILE"))
 	keyFile := strings.TrimSpace(os.Getenv("TLS_KEY_FILE"))
 	selfSigned := strings.EqualFold(strings.TrimSpace(os.Getenv("TLS_SELF_SIGNED")), "true")
+	if v, err := strconv.Atoi(strings.TrimSpace(os.Getenv("TCP_TTL_HOP_ADJUST"))); err == nil && v >= 0 && v <= 8 {
+		ttlHopAdjust = v
+	}
+	logFingerprints = strings.EqualFold(strings.TrimSpace(os.Getenv("PROXY_LOG_FINGERPRINTS")), "true")
 
 	upstreamURL, err := url.Parse(upstreamRaw)
 	if err != nil {

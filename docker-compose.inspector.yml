@@ -48,6 +48,12 @@ services:
       - TLS_SELF_SIGNED=${TLS_SELF_SIGNED:-true}
       - P0F_SOCKET_PATH=/var/run/p0f/p0f.sock
       - TCP_SYN_CAPTURE=${TCP_SYN_CAPTURE:-auto}
+      # Пакет клієнта проходить docker-bridge (маршрутизація хоста), і ядро зменшує
+      # TTL на 1 до того, як SYN бачить контейнер. Поправка повертає TTL, який
+      # відправив клієнт. Для network_mode: host задайте 0.
+      - TCP_TTL_HOP_ADJUST=${TCP_TTL_HOP_ADJUST:-1}
+      # true = логувати JA4/Akamai/TCP кожного запиту "/" (налагодження еталонів).
+      - PROXY_LOG_FINGERPRINTS=${PROXY_LOG_FINGERPRINTS:-false}
     # Потрібно для вбудованого pure-Go пасивного TCP SYN / JA4T парсера без окремого демона p0f
     cap_add:
       - NET_RAW

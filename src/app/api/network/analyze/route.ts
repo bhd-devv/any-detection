@@ -13,6 +13,7 @@ import {
   isPrivateOrLoopbackIp,
   normalizeTlsProbePayload,
   parseUserAgentSummary,
+  secretsEqual,
 } from "@/modules/network/normalize";
 import type { NetworkCheck } from "@/modules/network/types";
 
@@ -132,9 +133,18 @@ const lieDetectionSchema = z.object({
   }),
   navigatorUserAgent: z.string(),
   navigatorLanguages: strArr,
+  versionFeatures: z.record(z.string().max(64), z.boolean()).optional(),
 });
 
 const hardwareSchema = z.object({
+  canvasCrossApi: z
+    .object({
+      mainHash: z.string().max(16).nullable(),
+      workerHash: z.string().max(16).nullable(),
+      roundtripHash: z.string().max(16).nullable(),
+      workerError: z.string().max(300).optional(),
+    })
+    .optional(),
   canvas: z.object({
     supported: z.boolean(),
     complexHash1: z.string().nullable(),
@@ -145,7 +155,6 @@ const hardwareSchema = z.object({
     solidColorNoisePixels: z.number(),
     solidColorTotalPixels: z.number(),
     solidDataUrlStable: z.boolean(),
-    isBrave: z.boolean(),
     error: z.string().optional(),
   }),
   webgl: z.object({
@@ -236,9 +245,10 @@ const hardwareSchema = z.object({
       outerWidth: z.number(),
       outerHeight: z.number(),
       devicePixelRatio: z.number(),
+      documentHidden: z.boolean().optional(),
     }),
     jsEngine: z.object({
-      detectedEngine: z.enum(["v8", "spidermonkey", "jsc", "unknown"]),
+      detectedEngine: z.enum(["v8", "spidermonkey", "other", "unknown"]),
       evalToStringLength: z.number(),
       errorStackStyle: z.enum(["v8", "at_symbol", "other"]),
       mathHash: z.string(),
@@ -298,8 +308,6 @@ const hardwareSchema = z.object({
       appBadge: z.boolean(),
       windowBuffer: z.boolean(),
       mozPrefixed: z.boolean(),
-      applePay: z.boolean(),
-      safariGlobal: z.boolean(),
     }),
   }),
   mediaCodecs: z.object({
@@ -351,12 +359,7 @@ const hardwareSchema = z.object({
     timerElapsedMs: z.number(),
     timerLastDigits: strArr,
     timerResolutionMs: z.number().nullable().optional(),
-    isBrave: z.boolean(),
-    braveMode: z.enum(["strict", "standard", "allow", "none"]),
-    torLike: z.boolean(),
-    privacyBrowser: z
-      .enum(["Brave", "Tor Browser", "Firefox RFP"])
-      .nullable(),
+    privacyBrowser: z.enum(["Firefox RFP"]).nullable(),
     extensionsBitmask: z.string(),
     detectedExtensions: strArr,
   }),
@@ -519,6 +522,7 @@ const submissionSchema = z.object({
     timezone: z.string(),
     timezoneOffsetMinutes: z.number(),
     measuredAt: z.string().max(64).optional(),
+    httpRttMs: z.number().min(0).max(60_000).nullable().optional(),
   }),
   // Блоки валідуються окремо: помилка в одному не скасовує решту звіту.
   lieDetection: z.unknown().optional(),
@@ -603,7 +607,7 @@ export async function POST(request: Request) {
   const { proxySharedSecret } = getNetworkProbeConfig();
   const trustedProxy =
     Boolean(proxySharedSecret) &&
-    (request.headers.get("x-proxy-secret") ?? "") === proxySharedSecret;
+    secretsEqual((request.headers.get("x-proxy-secret") ?? "").trim(), proxySharedSecret);
   const observedHttpIp = extractClientIp(request.headers, trustedProxy);
   const httpUserAgent = request.headers.get("user-agent") ?? "";
   const httpSecChUaPlatform = request.headers.get("sec-ch-ua-platform");
@@ -622,9 +626,17 @@ export async function POST(request: Request) {
     observedHttpIp && !isPrivateOrLoopbackIp(observedHttpIp) ? observedHttpIp : null;
   const ipForIntel = httpIp ?? tlsH2Tcp.probeIp ?? observedHttpIp;
 
+  const uaSummary = parseUserAgentSummary(
+    body.clientContext.userAgent || httpUserAgent,
+    body.clientContext.uaPlatform || httpSecChUaPlatform,
+  );
+  // Непідтримуваний браузер (не Chrome і не Firefox) не перевіряється:
+  // зовнішні IP/DNS-запити й аналізатори блоків для нього не викликаємо.
+  const supported = uaSummary.browser !== "unsupported";
+
   const [ipIntel, dnsLeak] = await Promise.all([
-    lookupIpIntelligence(ipForIntel),
-    body.dnsSession
+    lookupIpIntelligence(supported ? ipForIntel : null),
+    supported && body.dnsSession
       ? fetchDnsLeakResults(body.dnsSession.provider, body.dnsSession.testId)
       : Promise.resolve({
           provider: "unavailable" as const,
@@ -634,19 +646,14 @@ export async function POST(request: Request) {
         }),
   ]);
 
-  const uaSummary = parseUserAgentSummary(
-    body.clientContext.userAgent || httpUserAgent,
-    body.clientContext.uaPlatform || httpSecChUaPlatform,
-  );
-
-  const lieDetectionChecks = lieDetection
+  const lieDetectionChecks = supported && lieDetection
     ? analyzeLieDetectionSignals({
         httpHeaders: request.headers,
         submission: lieDetection,
       })
     : [];
 
-  const hardwareChecks = hardware
+  const hardwareChecks = supported && hardware
     ? analyzeHardwareSignals({
         claimedBrowser: uaSummary.browser,
         claimedOs: uaSummary.os,
@@ -654,7 +661,7 @@ export async function POST(request: Request) {
       })
     : [];
 
-  const automationChecks = automation
+  const automationChecks = supported && automation
     ? analyzeAutomationSignals({
         submission: automation,
         claimedBrowser: uaSummary.browser,

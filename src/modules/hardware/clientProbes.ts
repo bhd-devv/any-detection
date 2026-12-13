@@ -1,6 +1,7 @@
 "use client";
 
 import type {
+  CanvasCrossApiProbeData,
   AudioProbeData,
   CanvasProbeData,
   CssSystemStylesProbeData,
@@ -30,9 +31,6 @@ interface WebGpuAdapterLike {
 }
 
 interface NavigatorWithHardware extends Navigator {
-  brave?: {
-    isBrave?: () => Promise<boolean>;
-  };
   deviceMemory?: number;
   keyboard?: {
     getLayoutMap?: () => Promise<Map<string, string>>;
@@ -102,9 +100,6 @@ function renderComplexScene(canvas: HTMLCanvasElement): {
 }
 
 function collectCanvasProbe(): CanvasProbeData {
-  const nav = navigator as NavigatorWithHardware;
-  const isBrave = typeof nav.brave !== "undefined";
-
   try {
     const c1 = document.createElement("canvas");
     const c2 = document.createElement("canvas");
@@ -122,7 +117,6 @@ function collectCanvasProbe(): CanvasProbeData {
         solidColorNoisePixels: 0,
         solidColorTotalPixels: 0,
         solidDataUrlStable: false,
-        isBrave,
         error: "Canvas 2D контекст недоступний.",
       };
     }
@@ -185,7 +179,6 @@ function collectCanvasProbe(): CanvasProbeData {
       solidColorNoisePixels,
       solidColorTotalPixels,
       solidDataUrlStable,
-      isBrave,
     };
   } catch (error) {
     return {
@@ -198,7 +191,6 @@ function collectCanvasProbe(): CanvasProbeData {
       solidColorNoisePixels: 0,
       solidColorTotalPixels: 0,
       solidDataUrlStable: false,
-      isBrave,
       error: error instanceof Error ? error.message : "Canvas error",
     };
   }
@@ -468,11 +460,7 @@ function measureAnalyserSilentUniqueCount(
 
 async function collectAudioProbe(): Promise<AudioProbeData> {
   const OfflineCtx =
-    typeof window !== "undefined"
-      ? window.OfflineAudioContext ||
-        (window as unknown as { webkitOfflineAudioContext?: typeof OfflineAudioContext })
-          .webkitOfflineAudioContext
-      : undefined;
+    typeof window !== "undefined" ? window.OfflineAudioContext : undefined;
 
   if (!OfflineCtx) {
     return {
@@ -877,13 +865,7 @@ function collectJsEngine(): OsEnvProbeData["jsEngine"] {
       typeof CSS !== "undefined" &&
       typeof CSS.supports === "function" &&
       CSS.supports("-moz-appearance", "none");
-    if (isMoz) {
-      detectedEngine = "spidermonkey";
-    } else if ((navigator.vendor ?? "").includes("Apple")) {
-      detectedEngine = "jsc";
-    } else {
-      detectedEngine = evalToStringLength === 37 ? "spidermonkey" : "jsc";
-    }
+    detectedEngine = isMoz || evalToStringLength === 37 ? "spidermonkey" : "other";
   }
 
   let nullPropertyError: string | null = null;
@@ -1030,6 +1012,7 @@ async function collectOsEnvProbe(): Promise<OsEnvProbeData> {
       outerWidth: window.outerWidth ?? 0,
       outerHeight: window.outerHeight ?? 0,
       devicePixelRatio: window.devicePixelRatio ?? 1,
+      documentHidden: document.visibilityState === "hidden",
     },
     jsEngine: collectJsEngine(),
     hardware: {
@@ -1083,23 +1066,17 @@ function collectPlatformEstimateProbe(): PlatformEstimateProbeData {
 
   const featureFlagsList = [
     safeCheck(() => "chrome" in win),
-    safeCheck(() => "brave" in nav),
-    safeCheck(() => "ApplePaySetup" in win),
-    safeCheck(() => typeof win.opr !== "undefined" || typeof win.onoperadetachedviewchange === "object"),
     safeCheck(() => nav.serial !== undefined),
     safeCheck(() => typeof Element !== "undefined" && Boolean(Element.prototype.attachShadow)),
     safeCheck(() => typeof win.caches !== "undefined"),
     safeCheck(() => typeof WebAssembly !== "undefined" && typeof WebAssembly.instantiate === "function"),
     safeCheck(() => "Buffer" in win),
     safeCheck(() => "showModalDialog" in win),
-    safeCheck(() => "safari" in win),
-    safeCheck(() => "webkitCancelAnimationFrame" in win),
     safeCheck(() => "mozGetUserMedia" in nav),
     safeCheck(() => typeof win.USB === "function"),
     safeCheck(() => typeof win.BrowserCaptureMediaStreamTrack === "function"),
     safeCheck(() => typeof win.PaymentRequestUpdateEvent === "function"),
     safeCheck(() => typeof win.PressureObserver === "function"),
-    safeCheck(() => "audioSession" in nav),
     safeCheck(
       () =>
         typeof navigator !== "undefined" &&
@@ -1153,10 +1130,8 @@ function collectPlatformEstimateProbe(): PlatformEstimateProbeData {
     sharedWorker: hasSharedWorker,
     touch: hasTouch,
     appBadge: hasAppBadge,
-    windowBuffer: featureFlagsList[8],
-    mozPrefixed: featureFlagsList[12],
-    applePay: featureFlagsList[2],
-    safariGlobal: featureFlagsList[10],
+    windowBuffer: safeCheck(() => "Buffer" in win),
+    mozPrefixed: safeCheck(() => "mozGetUserMedia" in nav),
   };
 
   const secure = typeof window !== "undefined" ? Boolean(window.isSecureContext) : false;
@@ -1820,29 +1795,9 @@ async function collectKeyboardLayoutProbe(): Promise<KeyboardLayoutProbeData> {
   }
 }
 
-async function detectBraveBrowser(): Promise<boolean> {
-  if (typeof navigator === "undefined") return false;
-  const nav = navigator as NavigatorWithHardware;
-  if (!nav.brave) return false;
-  try {
-    if (typeof nav.brave.isBrave === "function") {
-      const res = await Promise.race([
-        nav.brave.isBrave(),
-        new Promise<boolean>((resolve) => setTimeout(() => resolve(true), 500)),
-      ]);
-      return Boolean(res);
-    }
-    return true;
-  } catch {
-    return true;
-  }
-}
-
-async function collectResistanceProbe(
-  analyserSilentUniqueCount: number | null,
-): Promise<ResistanceProbeData> {
+async function collectResistanceProbe(): Promise<ResistanceProbeData> {
   // Точність таймера вимірюємо як мінімальний ненульовий крок
-  // performance.now(). Останні цифри Date.now() Tor/RFP не ідентифікують.
+  // performance.now(). Останні цифри Date.now() RFP не ідентифікують.
   const timerLastDigits: string[] = [];
   const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
   let minStep = Number.POSITIVE_INFINITY;
@@ -1869,27 +1824,8 @@ async function collectResistanceProbe(
   const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
   const timerElapsedMs = Math.max(0, Math.round(t1 - t0));
   const timerResolutionMs = Number.isFinite(minStep) ? Number(minStep.toFixed(4)) : null;
-  // RFP у Firefox ≈ 16.67 мс, Tor ≈ 100 мс; штатно 0.005–1 мс.
+  // RFP у Firefox ≈ 16.67 мс; штатно 0.005–1 мс.
   const timerPrecisionReduced = timerResolutionMs !== null && timerResolutionMs >= 15;
-
-  const isBrave = await detectBraveBrowser();
-  let braveMode: ResistanceProbeData["braveMode"] = "none";
-  if (isBrave) {
-    if ((analyserSilentUniqueCount ?? 0) > 1) {
-      braveMode = "strict";
-    } else {
-      const pluginsList =
-        typeof navigator !== "undefined" && navigator.plugins
-          ? Array.from(navigator.plugins)
-          : [];
-      const hasChromePlugins =
-        pluginsList.filter((p) =>
-          /(Chrom(e|ium)|Microsoft Edge) PDF (Plugin|Viewer)/.test(p.name),
-        ).length === 2;
-      braveMode =
-        pluginsList.length > 0 && !hasChromePlugins ? "standard" : "allow";
-    }
-  }
 
   const isGecko = safeCheck(
     () =>
@@ -1897,20 +1833,9 @@ async function collectResistanceProbe(
       typeof CSS.supports === "function" &&
       CSS.supports("-moz-appearance", "none"),
   );
-  const torLike =
-    isGecko &&
-    timerPrecisionReduced &&
-    !safeCheck(() => "RTCRtpTransceiver" in window) &&
-    !safeCheck(() => "MediaDevices" in window) &&
-    !safeCheck(() => "Credential" in window);
-
-  const privacyBrowser: ResistanceProbeData["privacyBrowser"] = isBrave
-    ? "Brave"
-    : torLike
-      ? "Tor Browser"
-      : isGecko && timerPrecisionReduced
-        ? "Firefox RFP"
-        : null;
+  // Знижена точність таймера в Gecko — штатний privacy.resistFingerprinting.
+  const privacyBrowser: ResistanceProbeData["privacyBrowser"] =
+    isGecko && timerPrecisionReduced ? "Firefox RFP" : null;
 
   const detectedExtensions: string[] = [];
   const win =
@@ -1963,13 +1888,114 @@ async function collectResistanceProbe(
     timerElapsedMs,
     timerLastDigits,
     timerResolutionMs,
-    isBrave,
-    braveMode,
-    torLike,
     privacyBrowser,
     extensionsBitmask,
     detectedExtensions,
   };
+}
+
+// Сцена для порівняння API читання (лише геометрія). Функція самодостатня (без замикань):
+// її текст виконується і в Worker. Непрозорий фон — щоб PNG-цикл не змінював
+// пікселі через премультиплікацію альфи.
+function drawCrossApiScene(ctx: OffscreenCanvasRenderingContext2D | CanvasRenderingContext2D): void {
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, 240, 60);
+  ctx.fillStyle = "#1d4ed8";
+  ctx.beginPath();
+  ctx.arc(30, 30, 18, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = "#10b981";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(60, 50);
+  ctx.bezierCurveTo(100, 5, 160, 55, 230, 10);
+  ctx.stroke();
+  ctx.strokeStyle = "#f59e0b";
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.ellipse(150, 30, 40, 14, 0.4, 0, Math.PI * 2);
+  ctx.stroke();
+  // Без тексту: шрифти в Worker растеризуються інакше (у Firefox — штатно),
+  // а краї антиаліасингу дають і криві.
+}
+
+function fnv1aHex(data: Uint8ClampedArray): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < data.length; i += 1) {
+    h ^= data[i] ?? 0;
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, "0");
+}
+
+async function collectCanvasCrossApiProbe(): Promise<CanvasCrossApiProbeData> {
+  const result: CanvasCrossApiProbeData = { mainHash: null, workerHash: null, roundtripHash: null };
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = 240;
+    canvas.height = 60;
+    // willReadFrequently → програмна растеризація, як і в Worker.
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return result;
+    drawCrossApiScene(ctx);
+    result.mainHash = fnv1aHex(ctx.getImageData(0, 0, 240, 60).data);
+
+    const img = new Image();
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error("decode"));
+      img.src = canvas.toDataURL("image/png");
+    });
+    const c2 = document.createElement("canvas");
+    c2.width = 240;
+    c2.height = 60;
+    const ctx2 = c2.getContext("2d", { willReadFrequently: true });
+    if (ctx2) {
+      ctx2.drawImage(img, 0, 0);
+      result.roundtripHash = fnv1aHex(ctx2.getImageData(0, 0, 240, 60).data);
+    }
+  } catch {
+    // головний шлях недоступний — порівнювати нічого
+  }
+
+  if (typeof Worker === "undefined" || typeof OffscreenCanvas === "undefined") {
+    result.workerError = "OffscreenCanvas / Worker недоступні";
+    return result;
+  }
+  const source = `
+    const drawCrossApiScene = ${drawCrossApiScene.toString()};
+    const fnv1aHex = ${fnv1aHex.toString()};
+    try {
+      const c = new OffscreenCanvas(240, 60);
+      const ctx = c.getContext("2d", { willReadFrequently: true });
+      drawCrossApiScene(ctx);
+      postMessage({ hash: fnv1aHex(ctx.getImageData(0, 0, 240, 60).data) });
+    } catch (e) {
+      postMessage({ error: String(e) });
+    }`;
+  const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+  try {
+    const worker = new Worker(url);
+    const reply = await new Promise<{ hash?: string; error?: string }>((resolve) => {
+      const timer = setTimeout(() => resolve({ error: "timeout" }), 3000);
+      worker.onmessage = (e: MessageEvent) => {
+        clearTimeout(timer);
+        resolve(e.data as { hash?: string; error?: string });
+      };
+      worker.onerror = (e) => {
+        clearTimeout(timer);
+        resolve({ error: e.message || "worker error" });
+      };
+    });
+    worker.terminate();
+    if (reply.hash) result.workerHash = reply.hash;
+    else result.workerError = reply.error ?? "немає відповіді";
+  } catch (e) {
+    result.workerError = e instanceof Error ? e.message : "worker error";
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+  return result;
 }
 
 export async function runHardwareProbes(
@@ -1991,12 +2017,12 @@ export async function runHardwareProbes(
     collectKeyboardLayoutProbe(),
   ]);
 
-  const resistance = await collectResistanceProbe(
-    audio.analyserSilentUniqueCount,
-  );
+  const resistance = await collectResistanceProbe();
+  const canvasCrossApi = await collectCanvasCrossApiProbe();
 
   return {
     canvas,
+    canvasCrossApi,
     webgl,
     audio,
     fontsAndRects,

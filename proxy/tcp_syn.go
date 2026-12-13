@@ -24,6 +24,10 @@ type TCPFingerprint struct {
 	// Source описує походження полів: syn_exact (захоплений SYN саме цього
 	// потоку), tcp_info (сокет сервера: MSS/PMTU, без TTL), p0f.
 	Source string
+	// RTTMicros — RTT TCP-рукостискання з боку сервера (TCP_INFO /
+	// TCP_CONNECTION_INFO), мкс. Це відстань до того, хто відкрив TCP-з'єднання
+	// (для HTTP/SOCKS-проксі — до вихідного вузла, а не до браузера).
+	RTTMicros int
 }
 
 type TCPSynRecord struct {

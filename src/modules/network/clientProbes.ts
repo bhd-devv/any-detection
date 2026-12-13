@@ -19,6 +19,13 @@ async function runTlsHttp2TcpProbe(tlsProbeUrl: string): Promise<{
   raw: unknown;
   error?: string;
 }> {
+  if (!tlsProbeUrl) {
+    return {
+      raw: null,
+      error:
+        "Зовнішню TLS-пробу не налаштовано. JA3/JA4, HTTP/2 і TCP знімає Go-проксі; без нього задайте NETWORK_PROBE_URL — сервіс, що віддає Access-Control-Allow-Origin.",
+    };
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
 
@@ -41,9 +48,10 @@ async function runTlsHttp2TcpProbe(tlsProbeUrl: string): Promise<{
     return {
       raw: null,
       error:
-        error instanceof Error
-          ? `TLS-проба недоступна (${error.message}).`
-          : "TLS-проба недоступна.",
+        error instanceof Error && error.name === "AbortError"
+          ? `TLS-проба (${tlsProbeUrl}) не відповіла за 8 с.`
+          : // Браузер не розрізняє для скрипту мережеву помилку й відмову CORS.
+            `TLS-проба (${tlsProbeUrl}) недоступна з браузера: мережева помилка або сервіс не дозволяє CORS-запити (немає Access-Control-Allow-Origin).`,
     };
   } finally {
     clearTimeout(timer);
@@ -275,6 +283,38 @@ function collectClientContext(): {
   };
 }
 
+/**
+ * Мінімальний RTT запиту до цього ж сайту: responseStart − requestStart з
+ * Resource Timing на теплому з'єднанні. Мінімум із кількох спроб відкидає
+ * паузи сервера; лишається час мережі (плюс мізерна обробка /api/health).
+ */
+async function measureHttpRtt(samples = 6): Promise<number | null> {
+  if (typeof performance === "undefined" || typeof performance.getEntriesByName !== "function") {
+    return null;
+  }
+  // Буфер Resource Timing (типово 250 записів) до цього моменту вже заповнений
+  // ресурсами сторінки й DNS-пробами — нові записи тоді не з'являються.
+  performance.clearResourceTimings?.();
+  const values: number[] = [];
+  for (let i = 0; i < samples; i += 1) {
+    const url = new URL(`/api/health?rtt=${Date.now()}-${i}`, window.location.href).href;
+    try {
+      const res = await fetch(url, { cache: "no-store" });
+      // Запис Resource Timing з'являється лише після завершення тіла відповіді.
+      await res.arrayBuffer();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    } catch {
+      continue;
+    }
+    const entry = performance.getEntriesByName(url).pop() as PerformanceResourceTiming | undefined;
+    if (entry && entry.requestStart > 0 && entry.responseStart >= entry.requestStart) {
+      values.push(entry.responseStart - entry.requestStart);
+    }
+  }
+  if (values.length < 3) return null;
+  return Number(Math.min(...values).toFixed(1));
+}
+
 export async function runClientNetworkProbes(
   options: {
     tlsProbeUrl: string;
@@ -291,6 +331,8 @@ export async function runClientNetworkProbes(
     runWebRtcProbe(),
     triggerDnsQueries(options.dnsSession?.probeUrls ?? []),
   ]);
+  // RTT міряємо після паралельних проб, щоб вони не забивали канал.
+  clientContext.httpRttMs = await measureHttpRtt();
 
   return {
     tlsProbeRaw: tlsResult.raw,

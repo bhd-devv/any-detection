@@ -44,7 +44,11 @@ export interface NetworkCheck {
   details: NetworkCheckDetail[];
 }
 
-export type ClaimedBrowser = "chrome" | "firefox" | "safari" | "edge" | "other";
+/**
+ * Підтримуються лише Chrome і Firefox. Усе інше (Safari, Edge, Opera, мобільні
+ * WebKit-обгортки…) — unsupported: такі браузери не перевіряються.
+ */
+export type ClaimedBrowser = "chrome" | "firefox" | "unsupported";
 export type ClaimedOs =
   | "windows"
   | "macos"
@@ -114,6 +118,8 @@ export interface NormalizedTlsH2Tcp {
     p0f: string | null;
     ja4t: string | null;
     tcpOptions: string | null;
+    /** RTT TCP-рукостискання з боку сервера, мс (Go-проксі). */
+    rttMs?: number | null;
   };
 }
 
@@ -213,6 +219,8 @@ export interface ClientContext {
   timezoneOffsetMinutes: number;
   /** Момент вимірювання зсуву (ISO), щоб звіряти його з назвою зони. */
   measuredAt?: string;
+  /** Мінімальний HTTP RTT до цього ж сайту з браузера, мс (Resource Timing). */
+  httpRttMs?: number | null;
 }
 
 export interface ClientNetworkSubmission {
@@ -247,7 +255,13 @@ export interface NetworkAnalysisReport extends NetworkAnalysisReportExtras {
   scoring: {
     score: number;
     calibrated: false;
-    coverage: { evaluated: number; unknown: number; total: number; percent: number };
+    coverage: {
+      evaluated: number;
+      unknown: number;
+      total: number;
+      percent: number;
+      weakLayers?: Array<ScoreBreakdown["layer"]>;
+    };
     causes: Array<{ cause: string; checks: string[]; penalty: number }>;
     layers: ScoreBreakdown[];
     lowConfidence: boolean;

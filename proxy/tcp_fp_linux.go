@@ -55,6 +55,9 @@ func extractTCPFingerprint(
 					if fp.Source == "" {
 						fp.Source = "tcp_info"
 					}
+					if info.Rtt > 0 {
+						fp.RTTMicros = int(info.Rtt)
+					}
 					// Advmss — це MSS, який оголошує САМ сервер, тож він не
 					// описує клієнта. Snd_mss = min(MSS клієнта, PMTU) —
 					// найближча доступна оцінка з боку сокета.

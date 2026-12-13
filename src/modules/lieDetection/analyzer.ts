@@ -4,6 +4,10 @@ import type {
   RealmSnapshot,
 } from "@/modules/lieDetection/types";
 import { parsePlatformHint, parseUserAgentSummary } from "@/modules/network/normalize";
+import {
+  evaluateVersionFeatures,
+  VERSION_MARGIN,
+} from "@/modules/lieDetection/versionFeatures";
 import type {
   CheckSeverity,
   NetworkCategory,
@@ -30,7 +34,7 @@ const TIMEZONE_ALIASES: Record<string, string> = {
   "america/buenos_aires": "America/Argentina/Buenos_Aires",
 };
 
-const REAL_BRAND_REGEX = /google chrome|chromium|microsoft edge|brave|opera/i;
+const REAL_BRAND_REGEX = /google chrome|chromium/i;
 
 function makeCheck(
   id: string,
@@ -84,7 +88,7 @@ function extractSecChMajorVersion(
   brandsArr: Array<{ brand: string; version: string }>,
 ): number | null {
   const fromArr = brandsArr.find((b) =>
-    /google chrome|microsoft edge|chromium/i.test(b.brand),
+    /google chrome|chromium/i.test(b.brand),
   );
   if (fromArr) {
     const major = Number(fromArr.version.split(".")[0]);
@@ -94,7 +98,7 @@ function extractSecChMajorVersion(
   if (brandsStr) {
     const matches = brandsStr.matchAll(/"([^"]+)";v="([^"]+)"/g);
     for (const m of matches) {
-      if (/google chrome|microsoft edge|chromium/i.test(m[1] ?? "")) {
+      if (/google chrome|chromium/i.test(m[1] ?? "")) {
         const major = Number((m[2] ?? "").split(".")[0]);
         if (Number.isFinite(major) && major > 0) return major;
       }
@@ -139,6 +143,7 @@ function compareRealmPair(
   main: RealmSnapshot,
   otherName: string,
   other: RealmSnapshot,
+  soft: string[],
 ): string[] {
   const diffs: string[] = [];
   if (!main.supported || !other.supported) return diffs;
@@ -174,14 +179,16 @@ function compareRealmPair(
       `deviceMemory: Main ${main.deviceMemory} vs ${otherName} ${other.deviceMemory}`,
     );
   }
-  if (
-    main.languages.length > 0 &&
-    other.languages.length > 0 &&
-    main.languages.join(",") !== other.languages.join(",")
-  ) {
-    diffs.push(
-      `languages: Main [${main.languages.join(",")}] vs ${otherName} [${other.languages.join(",")}]`,
-    );
+  // Мови: основна мова — жорсткий сигнал (як і в перевірці Accept-Language);
+  // різниця лише в решті списку — м'який: вбудовані браузери (Electron) і
+  // скорочення списку мов дають її без жодної підміни.
+  if (main.languages.length > 0 && other.languages.length > 0) {
+    const text = `languages: Main [${main.languages.join(",")}] vs ${otherName} [${other.languages.join(",")}]`;
+    if ((main.languages[0] ?? "").toLowerCase() !== (other.languages[0] ?? "").toLowerCase()) {
+      diffs.push(text);
+    } else if (main.languages.join(",") !== other.languages.join(",")) {
+      soft.push(text);
+    }
   }
 
   const tzMain = canonicalTz(main.timezone);
@@ -255,13 +262,14 @@ export function analyzeLieDetectionSignals(input: {
   // ---------------------------------------------------------------------------
   // 1. Main Thread vs Iframe vs BehemothIframe vs Web Worker / SharedWorker
   // ---------------------------------------------------------------------------
+  const softRealmDiffs: string[] = [];
   const allRealmDiffs: string[] = [
-    ...compareRealmPair(realms.main, "Iframe", realms.iframe),
+    ...compareRealmPair(realms.main, "Iframe", realms.iframe, softRealmDiffs),
     ...(realms.behemothIframe
-      ? compareRealmPair(realms.main, "BehemothIframe", realms.behemothIframe)
+      ? compareRealmPair(realms.main, "BehemothIframe", realms.behemothIframe, softRealmDiffs)
       : []),
-    ...compareRealmPair(realms.main, "WebWorker", realms.worker),
-    ...compareRealmPair(realms.main, "SharedWorker", realms.sharedWorker),
+    ...compareRealmPair(realms.main, "WebWorker", realms.worker, softRealmDiffs),
+    ...compareRealmPair(realms.main, "SharedWorker", realms.sharedWorker, softRealmDiffs),
   ];
 
   // Cross-check userAgentData Main vs Worker / SharedWorker
@@ -401,7 +409,18 @@ export function analyzeLieDetectionSignals(input: {
         "realm_consistency",
         "problem",
         "Протікання параметрів між Main Thread / Iframe / Workers",
-        `Виявлено розбіжності між ізольованими контекстами: ${allRealmDiffs.join("; ")}. Типовий слід антидетекту або розширення, що підміняє лише головне вікно.`,
+        `Виявлено розбіжності між ізольованими контекстами: ${allRealmDiffs.join("; ")}. Типовий слід антидетекту або розширення, що підміняє лише головне вікно.${softRealmDiffs.length > 0 ? ` Додатково (не впливає на ступінь): ${softRealmDiffs.join("; ")}.` : ""}`,
+        realmDetails,
+      ),
+    );
+  } else if (softRealmDiffs.length > 0) {
+    checks.push(
+      makeCheck(
+        "realm_languages_tail_diff",
+        "realm_consistency",
+        "inaccuracy",
+        "Списки мов у контекстах відрізняються (основна мова однакова)",
+        `${softRealmDiffs.join("; ")}. Основна мова збігається; різниця лише в додаткових мовах. Таке буває у вбудованих браузерах (Electron) і без підміни — сам по собі це не доказ.`,
         realmDetails,
       ),
     );
@@ -802,7 +821,7 @@ export function analyzeLieDetectionSignals(input: {
   ];
 
   const isModernChromium =
-    (uaSummary.browser === "chrome" || uaSummary.browser === "edge") &&
+    uaSummary.browser === "chrome" &&
     (uaSummary.browserVersion ?? 0) >= 95;
 
   if (uaMismatches.length > 0) {
@@ -850,6 +869,14 @@ export function analyzeLieDetectionSignals(input: {
   const jsPrimaryBase = baseLang(jsLangs[0]);
   const intlBase = baseLang(intlLocale);
   const jsBaseSet = new Set(jsLangs.map(baseLang).filter(Boolean));
+  const acceptBaseSet = new Set(acceptList.map(baseLang).filter(Boolean));
+  // Chrome скорочує Accept-Language до однієї мови, тож решту списку можна
+  // порівнювати лише тоді, коли заголовок містить кілька мов.
+  const acceptListComparable = acceptList.length > 1 && jsBaseSet.size > 0;
+  const langListDiff =
+    acceptListComparable &&
+    (acceptBaseSet.size !== jsBaseSet.size ||
+      [...acceptBaseSet].some((l) => !jsBaseSet.has(l)));
 
   const langDetails: NetworkCheckDetail[] = [
     { label: "Accept-Language", value: acceptHeader ?? "не надіслано" },
@@ -892,7 +919,8 @@ export function analyzeLieDetectionSignals(input: {
     (intlBase && jsPrimaryBase && intlBase !== jsPrimaryBase) ||
     (acceptList[0] &&
       jsLangs[0] &&
-      acceptList[0].toLowerCase() !== jsLangs[0].toLowerCase())
+      acceptList[0].toLowerCase() !== jsLangs[0].toLowerCase()) ||
+    langListDiff
   ) {
     checks.push(
       makeCheck(
@@ -900,7 +928,9 @@ export function analyzeLieDetectionSignals(input: {
         "headers_js_api",
         "inaccuracy",
         "Часткова відмінність локалей (регіон або друга мова)",
-        `Базові мови сумісні, але локаль Intl ("${intlLocale ?? "—"}") або регіон Accept-Language ("${acceptList[0] ?? "—"}") відрізняються від "${jsLangs[0] ?? "—"}".`,
+        langListDiff
+          ? `Основна мова збігається, але набір мов Accept-Language [${acceptList.join(", ")}] відрізняється від navigator.languages [${jsLangs.join(", ")}].`
+          : `Базові мови сумісні, але локаль Intl ("${intlLocale ?? "—"}") або регіон Accept-Language ("${acceptList[0] ?? "—"}") відрізняються від "${jsLangs[0] ?? "—"}".`,
         langDetails,
       ),
     );
@@ -911,10 +941,73 @@ export function analyzeLieDetectionSignals(input: {
         "headers_js_api",
         "ok",
         "Accept-Language, navigator.languages та Intl узгоджені",
-        `Мовний профіль (${jsLangs[0] ?? acceptList[0] ?? intlLocale ?? "—"}) збігається між HTTP-заголовками, Navigator та Intl.`,
+        `Мовний профіль (${jsLangs[0] ?? acceptList[0] ?? intlLocale ?? "—"}) збігається між HTTP-заголовками, Navigator та Intl.${!acceptListComparable && jsLangs.length > 1 ? " Accept-Language містить одну мову (Chrome скорочує заголовок), тому порівнено лише основну." : ""}`,
         langDetails,
       ),
     );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Версія ядра за фічами рушія (Chrome / Firefox)
+  // ---------------------------------------------------------------------------
+  const versionBrowser =
+    uaSummary.browser === "chrome" || uaSummary.browser === "firefox" ? uaSummary.browser : null;
+  if (versionBrowser && uaSummary.browserVersion && submission.versionFeatures) {
+    const verdict = evaluateVersionFeatures(
+      versionBrowser,
+      uaSummary.browserVersion,
+      submission.versionFeatures,
+    );
+    const name = versionBrowser === "chrome" ? "Chrome" : "Firefox";
+    const versionDetails: NetworkCheckDetail[] = [
+      { label: "Заявлена версія", value: `${name} ${uaSummary.browserVersion}` },
+      { label: "Порівняно фіч", value: String(verdict.compared) },
+      {
+        label: "Відсутні",
+        value:
+          verdict.missing.map((f) => `${f.label} (${name} ${f[versionBrowser]})`).join(", ") || "немає",
+      },
+      {
+        label: "Новіші за заявлену",
+        value:
+          verdict.unexpected.map((f) => `${f.label} (${name} ${f[versionBrowser]})`).join(", ") ||
+          "немає",
+      },
+    ];
+    if (verdict.missing.length > 0) {
+      checks.push(
+        makeCheck(
+          "version_features_missing",
+          "headers_js_api",
+          verdict.missing.length >= 2 ? "problem" : "inaccuracy",
+          `Ядро старіше за заявлену версію ${name}`,
+          `Заявлено ${name} ${uaSummary.browserVersion}, але немає ${verdict.missing.length} фіч, доступних з ранніших версій (${verdict.missing.map((f) => f.label).join(", ")}). Ядро ймовірно не новіше за ${name} ${verdict.impliedMaxVersion}. Типово для антидетекту зі старим ядром під новим User-Agent.`,
+          versionDetails,
+        ),
+      );
+    } else if (verdict.unexpected.length >= 2) {
+      checks.push(
+        makeCheck(
+          "version_features_newer",
+          "headers_js_api",
+          "inaccuracy",
+          `Ядро новіше за заявлену версію ${name}`,
+          `Заявлено ${name} ${uaSummary.browserVersion}, але є фічі пізніших версій: ${verdict.unexpected.map((f) => f.label).join(", ")}. User-Agent занижено.`,
+          versionDetails,
+        ),
+      );
+    } else {
+      checks.push(
+        makeCheck(
+          "version_features_ok",
+          "headers_js_api",
+          "ok",
+          `Фічі рушія відповідають ${name} ${uaSummary.browserVersion}`,
+          `Порівняно ${verdict.compared} фіч JS/CSS/Intl із версіями їх появи (запас ${VERSION_MARGIN} версії).`,
+          versionDetails,
+        ),
+      );
+    }
   }
 
   return checks;

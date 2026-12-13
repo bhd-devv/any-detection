@@ -107,4 +107,6 @@ export interface LieDetectionSubmission {
   intl: IntlInfo;
   navigatorUserAgent: string;
   navigatorLanguages: string[];
+  /** id фічі рушія → чи доступна (перевірка версії ядра). */
+  versionFeatures?: Record<string, boolean>;
 }

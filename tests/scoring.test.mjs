@@ -32,3 +32,17 @@ test("бал у межах 0..100", () => {
   const r = buildScore(cats.map((c, i) => chk(`p${i}`, "problem", c)));
   assert.equal(r.score, 0);
 });
+
+test("випадання цілого шару знижує достовірність навіть за високого загального покриття", () => {
+  const checks = [
+    chk("tls_x", "unknown", "tls"),
+    chk("tcp_x", "unknown", "tcp_ip"),
+    chk("ip_x", "unknown", "ip_intel"),
+    chk("h_ok", "ok", "http_protocol"),
+    ...Array.from({ length: 12 }, (_, i) => chk(`hw${i}`, "ok", "canvas_fp")),
+  ];
+  const r = buildScore(checks);
+  assert.ok(r.coverage.percent >= 60);
+  assert.deepEqual(r.coverage.weakLayers, ["network"]);
+  assert.equal(r.lowConfidence, true);
+});

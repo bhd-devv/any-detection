@@ -6,6 +6,8 @@ const PUBLIC_PATHS = new Set([
   "/api/health",
   "/api/auth/login",
   "/api/auth/logout",
+  // Діагностичний вхід перевіряє DIAG_TOKEN сам і вимкнений без нього.
+  "/api/diag/login",
 ]);
 
 function isPublicPath(pathname: string): boolean {
