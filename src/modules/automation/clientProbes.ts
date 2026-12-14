@@ -650,7 +650,9 @@ async function collectHeadlessEnvProbe(): Promise<HeadlessEnvProbeData> {
   }
 
   const hasHeadlessUa =
-    ua.includes("HeadlessChrome") || baseBrands.includes("HeadlessChrome");
+    ua.includes("HeadlessChrome") ||
+    baseBrands.includes("HeadlessChrome") ||
+    fullBrands.includes("HeadlessChrome");
   const hasWindowChrome =
     typeof window !== "undefined" &&
     typeof (window as unknown as Record<string, unknown>).chrome !== "undefined";
@@ -785,7 +787,57 @@ async function collectHeadlessEnvProbe(): Promise<HeadlessEnvProbeData> {
         wc.runtime && typeof wc.runtime === "object"
           ? (wc.runtime as Record<string, unknown>)
           : undefined;
+      const isNativeFn = (fn: unknown): boolean | null => {
+        if (typeof fn !== "function") return null;
+        try {
+          return /\{\s*\[native code\]\s*\}\s*$/.test(Function.prototype.toString.call(fn));
+        } catch {
+          return false;
+        }
+      };
+      // csi() у справжньому Chrome віддає startE ≈ performance.timeOrigin
+      // (navigationStart) і pageT > 0; статичні моки часто повертають Date.now()
+      // або нулі.
+      let csiStartDeltaMs: number | null = null;
+      let csiPageT: number | null = null;
+      if (typeof wc.csi === "function") {
+        try {
+          const r = (wc.csi as () => Record<string, unknown>).call(wc);
+          if (r && typeof r === "object") {
+            if (typeof r.startE === "number" && typeof performance !== "undefined") {
+              csiStartDeltaMs = Math.round(r.startE - performance.timeOrigin);
+            }
+            if (typeof r.pageT === "number") csiPageT = r.pageT;
+          }
+        } catch {
+          csiStartDeltaMs = null;
+        }
+      }
+      let loadTimesKeysCount: number | null = null;
+      if (typeof wc.loadTimes === "function") {
+        try {
+          const lt = (wc.loadTimes as () => Record<string, unknown>).call(wc);
+          loadTimesKeysCount = lt && typeof lt === "object" ? Object.keys(lt).length : 0;
+        } catch {
+          loadTimesKeysCount = null;
+        }
+      }
+      let appIsInstalled: boolean | null = null;
+      try {
+        const app = wc.app as Record<string, unknown> | undefined;
+        if (app && typeof app === "object" && typeof app.isInstalled === "boolean") {
+          appIsInstalled = app.isInstalled;
+        }
+      } catch {
+        appIsInstalled = null;
+      }
       windowChromeShape = {
+        keys: Object.getOwnPropertyNames(wc).slice(0, 16),
+        loadTimesNative: isNativeFn(wc.loadTimes),
+        loadTimesKeysCount,
+        csiStartDeltaMs,
+        csiPageT,
+        appIsInstalled,
         present: true,
         ownKeysCount: Object.getOwnPropertyNames(wc).length,
         hasApp: "app" in wc,

@@ -388,9 +388,9 @@ function ChecksSection({
 
               {check.details.length > 0 && (
                 <dl className="mt-3 space-y-1 border-t border-zinc-800/80 pt-2.5 text-[11px]">
-                  {check.details.map((item) => (
+                  {check.details.map((item, idx) => (
                     <div
-                      key={`${check.id}-${item.label}`}
+                      key={`${check.id}-${idx}-${item.label}`}
                       className="flex items-start justify-between gap-3"
                     >
                       <dt className="shrink-0 text-zinc-500">{item.label}:</dt>

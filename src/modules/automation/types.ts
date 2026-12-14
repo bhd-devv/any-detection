@@ -112,6 +112,15 @@ export interface HeadlessEnvProbeData {
     csiNative: boolean | null;
     hasRuntimeOnMessage?: boolean;
     hasRuntimeConnect?: boolean;
+    /** Власні ключі window.chrome (у Chrome: loadTimes, csi, app). */
+    keys?: string[];
+    loadTimesNative?: boolean | null;
+    /** Кількість ключів у loadTimes() (у Chrome 13). */
+    loadTimesKeysCount?: number | null;
+    /** csi().startE − performance.timeOrigin, мс (у Chrome ≈ 0). */
+    csiStartDeltaMs?: number | null;
+    csiPageT?: number | null;
+    appIsInstalled?: boolean | null;
   };
 }
 
@@ -160,6 +169,11 @@ export interface BehaviorProbeData {
     maxCoalescedLen?: number;
     pointerDownCount?: number;
     pointerDownZeroPressureCount?: number;
+    pointerDownTrustedCount?: number;
+    /** Довірені pointerdown із buttons === 0 (неможливо для реального натискання). */
+    pointerDownZeroButtonsCount?: number;
+    /** Довірені pointerdown із pointerType === "". */
+    pointerDownEmptyTypeCount?: number;
     maxEventTimeDriftMs?: number | null;
   };
   touchEventsCount: number;

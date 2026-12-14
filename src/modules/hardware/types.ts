@@ -45,6 +45,15 @@ export interface WebGlGpuProbeData {
   gl2UnmaskedVendor?: string | null;
   gl2UnmaskedRenderer?: string | null;
   gl1Gl2Mismatch?: boolean;
+  /** SHADING_LANGUAGE_VERSION: у Chrome містить "Chromium", у Firefox — ні. */
+  shadingLanguageVersion?: string | null;
+  /** WEBGL_debug_shaders: діалект перекладеного шейдера (графічний бекенд ОС). */
+  debugShaders?: {
+    supported: boolean;
+    translatedLength: number | null;
+    dialect: "metal" | "hlsl" | "glsl" | "spirv" | "unknown" | null;
+    error?: string;
+  };
   readPixelsProbe?: {
     supported: boolean;
     hash1: string | null;
@@ -178,6 +187,8 @@ export interface OsEnvProbeData {
     colorDepthMatches?: boolean | null;
     /** Сторінка у фоновій вкладці: Chrome тоді віддає outerWidth/Height = 0. */
     documentHidden?: boolean;
+    /** screen.isExtended: boolean у Chromium, null (undefined) у Firefox. */
+    isExtended?: boolean | null;
   };
   scrollbarWidth?: number | null;
   mediaCapabilities?: {
@@ -208,6 +219,8 @@ export interface OsEnvProbeData {
     hasToSource: boolean;
     errorStackTraceLimit?: number | null;
     hasNavigatorTaintEnabled?: boolean;
+    /** new Error() має fileName/lineNumber/columnNumber (SpiderMonkey). */
+    errorGeckoProps?: boolean | null;
   };
   hardware: {
     hardwareConcurrency: number | null;

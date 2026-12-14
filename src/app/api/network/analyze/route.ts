@@ -277,6 +277,15 @@ const hardwareSchema = z.object({
     gl2UnmaskedVendor: z.string().nullable().optional(),
     gl2UnmaskedRenderer: z.string().nullable().optional(),
     gl1Gl2Mismatch: z.boolean().optional(),
+    shadingLanguageVersion: z.string().max(256).nullable().optional(),
+    debugShaders: z
+      .object({
+        supported: z.boolean(),
+        translatedLength: z.number().nullable(),
+        dialect: z.enum(["metal", "hlsl", "glsl", "spirv", "unknown"]).nullable(),
+        error: z.string().max(300).optional(),
+      })
+      .optional(),
     readPixelsProbe: z
       .object({
         supported: z.boolean(),
@@ -420,6 +429,7 @@ const hardwareSchema = z.object({
       dprMatches: z.boolean().nullable().optional(),
       colorDepthMatches: z.boolean().nullable().optional(),
       documentHidden: z.boolean().optional(),
+      isExtended: z.boolean().nullable().optional(),
     }),
     scrollbarWidth: z.number().nullable().optional(),
     mediaCapabilities: z
@@ -451,6 +461,7 @@ const hardwareSchema = z.object({
       hasToSource: z.boolean(),
       errorStackTraceLimit: z.number().nullable().optional(),
       hasNavigatorTaintEnabled: z.boolean().optional(),
+      errorGeckoProps: z.boolean().nullable().optional(),
     }),
     hardware: z.object({
       hardwareConcurrency: z.number().nullable(),
@@ -724,6 +735,12 @@ const automationSchema = z.object({
         csiNative: z.boolean().nullable(),
         hasRuntimeOnMessage: z.boolean().optional(),
         hasRuntimeConnect: z.boolean().optional(),
+        keys: z.array(z.string().max(64)).max(16).optional(),
+        loadTimesNative: z.boolean().nullable().optional(),
+        loadTimesKeysCount: z.number().nullable().optional(),
+        csiStartDeltaMs: z.number().nullable().optional(),
+        csiPageT: z.number().nullable().optional(),
+        appIsInstalled: z.boolean().nullable().optional(),
       })
       .optional(),
   }),
@@ -782,6 +799,9 @@ const automationSchema = z.object({
       maxCoalescedLen: z.number().optional(),
       pointerDownCount: z.number().optional(),
       pointerDownZeroPressureCount: z.number().optional(),
+      pointerDownTrustedCount: z.number().optional(),
+      pointerDownZeroButtonsCount: z.number().optional(),
+      pointerDownEmptyTypeCount: z.number().optional(),
       maxEventTimeDriftMs: z.number().nullable().optional(),
     }),
     touchEventsCount: z.number(),

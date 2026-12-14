@@ -63,6 +63,15 @@ export function isCoordinateLeak(
   isTouch: boolean,
 ): boolean {
   if (typeof window === "undefined" || isTouch) return false;
+  // Вікно на моніторі з від'ємними координатами (другий екран ліворуч або
+  // зверху) може дати випадковий збіг client/screen — не судимо.
+  if (
+    typeof window.screenX === "number" &&
+    typeof window.screenY === "number" &&
+    (window.screenX < 0 || window.screenY < 0)
+  ) {
+    return false;
+  }
   if (window.outerHeight - window.innerHeight <= 1) {
     // Fullscreen mode legitimately aligns viewport and screen coordinates
     return false;
@@ -121,6 +130,9 @@ export class BehaviorTracker {
   private maxCoalescedLen = 0;
   private pointerDownCount = 0;
   private pointerDownZeroPressureCount = 0;
+  private pointerDownTrustedCount = 0;
+  private pointerDownZeroButtonsCount = 0;
+  private pointerDownEmptyTypeCount = 0;
   private maxEventTimeDriftMs: number | null = null;
   private untrustedEventCount = 0;
   private totalEventsObserved = 0;
@@ -200,6 +212,17 @@ export class BehaviorTracker {
     if (isTouch) this.touchEventsCount += 1;
     if (isCoordinateLeak(e, isTouch)) {
       this.coordLeakCount += 1;
+    }
+    // Справжній pointerdown завжди має натиснуту кнопку (buttons > 0) і
+    // непорожній pointerType; сирі CDP/скриптові події часто шлють 0 і "".
+    if (e.isTrusted) {
+      this.pointerDownTrustedCount += 1;
+      if (typeof e.buttons === "number" && e.buttons === 0) {
+        this.pointerDownZeroButtonsCount += 1;
+      }
+      if (e.pointerType === "") {
+        this.pointerDownEmptyTypeCount += 1;
+      }
     }
     if (!isTouch && e.pointerType === "mouse" && typeof e.pressure === "number") {
       this.pointerDownCount += 1;
@@ -489,6 +512,9 @@ export class BehaviorTracker {
         maxCoalescedLen: this.maxCoalescedLen,
         pointerDownCount: this.pointerDownCount,
         pointerDownZeroPressureCount: this.pointerDownZeroPressureCount,
+        pointerDownTrustedCount: this.pointerDownTrustedCount,
+        pointerDownZeroButtonsCount: this.pointerDownZeroButtonsCount,
+        pointerDownEmptyTypeCount: this.pointerDownEmptyTypeCount,
         maxEventTimeDriftMs: this.maxEventTimeDriftMs,
       },
       touchEventsCount: this.touchEventsCount,

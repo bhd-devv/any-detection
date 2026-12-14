@@ -290,7 +290,7 @@ export function analyzeAutomationSignals(input: {
         "automation_cdp",
         "ok",
         "Ознак відкритого CDP (Runtime.enable) та sourceURL не виявлено",
-        "Усі 3 пастки (Error.stack, Error.prepareStackTrace, Error.name count) та стек викликів чисті — сторонній CDP-інспектор не активний.",
+        "Усі 4 пастки (Error.stack, Error.prepareStackTrace, Error.name count, DOM element id getter) та стек викликів чисті — сторонній CDP-інспектор не активний.",
         cdpDetails,
       ),
     );
@@ -502,33 +502,85 @@ export function analyzeAutomationSignals(input: {
     );
   }
 
-  if (
-    claimedBrowser === "chrome" &&
-    !isMobile &&
-    headlessEnv.windowChromeShape?.present &&
-    (headlessEnv.windowChromeShape.csiNative === false ||
-      headlessEnv.windowChromeShape.hasRuntimeOnMessage === true)
-  ) {
-    const wcLeak = headlessEnv.windowChromeShape.hasRuntimeOnMessage === true;
+  const wcShape = headlessEnv.windowChromeShape;
+  if (claimedBrowser === "chrome" && !isMobile && wcShape?.present) {
+    const wcLeak = wcShape.hasRuntimeOnMessage === true;
+    const wcReasons: string[] = [];
+    if (wcShape.csiNative === false) wcReasons.push("csi() не нативна");
+    if (wcShape.loadTimesNative === false) wcReasons.push("loadTimes() не нативна");
+    if (
+      typeof wcShape.csiStartDeltaMs === "number" &&
+      Math.abs(wcShape.csiStartDeltaMs) > 1000
+    ) {
+      wcReasons.push(
+        `csi().startE відстоїть від performance.timeOrigin на ${wcShape.csiStartDeltaMs} мс (у Chrome ≈ 0)`,
+      );
+    }
+    if (typeof wcShape.csiPageT === "number" && wcShape.csiPageT <= 0) {
+      wcReasons.push(`csi().pageT = ${wcShape.csiPageT} (у Chrome > 0)`);
+    }
+    if (
+      typeof wcShape.loadTimesKeysCount === "number" &&
+      (wcShape.loadTimesKeysCount < 10 || wcShape.loadTimesKeysCount > 16)
+    ) {
+      wcReasons.push(`loadTimes() має ${wcShape.loadTimesKeysCount} ключів (у Chrome 13)`);
+    }
+    if (wcShape.appIsInstalled === true) {
+      wcReasons.push("chrome.app.isInstalled === true на звичайній сторінці");
+    }
+    if (wcLeak || wcReasons.length > 0) {
+      checks.push(
+        makeCheck(
+          "window_chrome_tampered",
+          "automation_cdp",
+          wcLeak || wcReasons.length >= 2 ? "problem" : "inaccuracy",
+          wcLeak
+            ? "Витік фейкового window.chrome.runtime на сторінці"
+            : "Фейковий або перевизначений об'єкт window.chrome",
+          wcLeak
+            ? `window.chrome.runtime.onMessage доступний у контексті звичайної сторінки — типовий слід stealth-підміни window.chrome.${wcReasons.length > 0 ? ` Також: ${wcReasons.join("; ")}.` : ""}`
+            : `Об'єкт window.chrome не поводиться як нативний: ${wcReasons.join("; ")}. Ознака статичного стелс-мока у headless-середовищі.`,
+          [
+            {
+              label: "window.chrome ключі",
+              value: wcShape.keys?.join(", ") || String(wcShape.ownKeysCount),
+            },
+            {
+              label: "csi / loadTimes native",
+              value: `${String(wcShape.csiNative)} / ${String(wcShape.loadTimesNative ?? "—")}`,
+            },
+            {
+              label: "csi startE−timeOrigin / pageT",
+              value: `${wcShape.csiStartDeltaMs ?? "—"} мс / ${wcShape.csiPageT ?? "—"}`,
+            },
+            {
+              label: "loadTimes() ключів / app.isInstalled",
+              value: `${wcShape.loadTimesKeysCount ?? "—"} / ${String(wcShape.appIsInstalled ?? "—")}`,
+            },
+            {
+              label: "runtime.onMessage",
+              value: String(wcShape.hasRuntimeOnMessage ?? false),
+            },
+          ],
+        ),
+      );
+    }
+  }
+
+  // У чистому Firefox typeof window.chrome === "undefined" — наявність об'єкта
+  // під Firefox UA є витоком Chromium-рушія.
+  if (claimedBrowser === "firefox" && headlessEnv.hasWindowChrome) {
     checks.push(
       makeCheck(
-        "window_chrome_tampered",
+        "window_chrome_firefox_leak",
         "automation_cdp",
-        wcLeak ? "problem" : "inaccuracy",
-        wcLeak
-          ? "Витік фейкового window.chrome.runtime на сторінці"
-          : "Фейковий або перевизначений об'єкт window.chrome",
-        wcLeak
-          ? "window.chrome.runtime.onMessage доступний у контексті звичайної сторінки — типовий слід stealth-підміни window.chrome."
-          : "window.chrome.csi не є нативною функцією — ознака ручної інжекції window.chrome у headless-середовищі.",
+        "problem",
+        "Витік Chromium window.chrome під User-Agent Firefox",
+        "У Firefox об'єкт window.chrome відсутній; його наявність означає, що під Firefox UA працює рушій Chromium (або стелс-скрипт інжектить Chrome-моки без перевірки UA).",
         [
           {
             label: "window.chrome ключі",
-            value: String(headlessEnv.windowChromeShape.ownKeysCount),
-          },
-          {
-            label: "csi native / runtime.onMessage",
-            value: `${String(headlessEnv.windowChromeShape.csiNative)} / ${String(headlessEnv.windowChromeShape.hasRuntimeOnMessage ?? false)}`,
+            value: wcShape?.keys?.join(", ") || String(wcShape?.ownKeysCount ?? "—"),
           },
         ],
       ),
@@ -632,6 +684,30 @@ export function analyzeAutomationSignals(input: {
     "Microsoft Edge PDF Viewer",
     "WebKit built-in PDF",
   ]);
+  // pdfViewerEnabled === true означає вбудований PDF-переглядач, а він у
+  // Chrome і Firefox завжди публікує 5 PDF-плагінів. Порожній PluginArray при
+  // true — суперечність, яку дає часткова підміна navigator.plugins.
+  if (
+    (claimedBrowser === "chrome" || claimedBrowser === "firefox") &&
+    !isMobile &&
+    headlessEnv.pdfViewerEnabled === true &&
+    headlessEnv.pluginsCount === 0
+  ) {
+    checks.push(
+      makeCheck(
+        "plugins_pdf_contradiction",
+        "automation_cdp",
+        "problem",
+        "pdfViewerEnabled === true, але navigator.plugins порожній",
+        "Вбудований PDF-переглядач увімкнений, а PluginArray порожній. У справжніх Chrome і Firefox увімкнений переглядач завжди дає 5 PDF-плагінів — ознака часткової підміни navigator.plugins або headless-оточення.",
+        [
+          { label: "pdfViewerEnabled", value: "true" },
+          { label: "plugins / mimeTypes", value: `0 / ${headlessEnv.mimeTypesCount ?? "—"}` },
+        ],
+      ),
+    );
+  }
+
   if (headlessEnv.pluginNames && headlessEnv.pluginNames.length > 0) {
     const legacyFake = headlessEnv.pluginNames.filter((n) =>
       /shockwave|flash|native client|widevine|silverlight/i.test(n),
@@ -908,11 +984,11 @@ export function analyzeAutomationSignals(input: {
         "behavior_coord_leak",
         "behavior_biometrics",
         "problem",
-        "Витік координат вводу Input.cordinatesLeak (pageX === screenX)",
-        "Зафіксовано події вводу поза fullscreen, де pageX === screenX та pageY === screenY. Це класична сигнатура синтетичних CDP-кліків (Input.dispatchMouseEvent / page.mouse.click).",
+        "Витік координат вводу Input.cordinatesLeak (clientX === screenX)",
+        "Зафіксовано події вводу поза fullscreen, де clientX === screenX та clientY === screenY. Це класична сигнатура синтетичних CDP-кліків (Input.dispatchMouseEvent / page.mouse.click).",
         [
           {
-            label: "Клік «Перевірити» (page === screen)",
+            label: "Клік «Перевірити» (client === screen)",
             value: String(behavior.clickCoordLeak),
           },
           {
@@ -1007,6 +1083,16 @@ export function analyzeAutomationSignals(input: {
   ) {
     syntheticPointerReasons.push(
       `mouse pointerdown із pressure === 0 (${mouse.pointerDownZeroPressureCount}/${mouse.pointerDownCount})`,
+    );
+  }
+  if ((mouse.pointerDownZeroButtonsCount ?? 0) > 0) {
+    syntheticPointerReasons.push(
+      `pointerdown із buttons === 0 (${mouse.pointerDownZeroButtonsCount}/${mouse.pointerDownTrustedCount ?? "?"})`,
+    );
+  }
+  if ((mouse.pointerDownEmptyTypeCount ?? 0) > 0) {
+    syntheticPointerReasons.push(
+      `pointerdown з порожнім pointerType (${mouse.pointerDownEmptyTypeCount}/${mouse.pointerDownTrustedCount ?? "?"})`,
     );
   }
   if ((mouse.coalescedZeroCount ?? 0) > 0) {

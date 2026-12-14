@@ -844,6 +844,57 @@ async function probeWorkerWebGpu(): Promise<{
   }
 }
 
+/**
+ * WEBGL_debug_shaders: перекладений компілятором ANGLE/драйвером шейдер видає
+ * справжній графічний бекенд ОС (Metal на macOS, HLSL/D3D на Windows, GLSL
+ * на Linux/Android/Firefox) незалежно від підміненого UNMASKED_RENDERER.
+ */
+function classifyTranslatedShader(src: string): "metal" | "hlsl" | "glsl" | "spirv" | "unknown" {
+  if (/#include\s*<metal_stdlib>|ANGLE_ALWAYS_INLINE|\[\[position\]\]|metal::/.test(src)) {
+    return "metal";
+  }
+  if (/SV_Position|dx_ViewAdjust|\bfloat4\b|\bstatic\s+float/.test(src)) return "hlsl";
+  if (/OpCapability|OpEntryPoint/.test(src)) return "spirv";
+  if (/gl_Position|gl_PointSize|void\s+main\s*\(/.test(src)) return "glsl";
+  return "unknown";
+}
+
+function collectDebugShaders(
+  gl: WebGLRenderingContext | null,
+): WebGlGpuProbeData["debugShaders"] {
+  if (!gl) return { supported: false, translatedLength: null, dialect: null };
+  try {
+    const ext = gl.getExtension("WEBGL_debug_shaders") as {
+      getTranslatedShaderSource?: (s: WebGLShader) => string;
+    } | null;
+    if (!ext || typeof ext.getTranslatedShaderSource !== "function") {
+      return { supported: false, translatedLength: null, dialect: null };
+    }
+    const shader = gl.createShader(gl.VERTEX_SHADER);
+    if (!shader) return { supported: true, translatedLength: null, dialect: null };
+    gl.shaderSource(
+      shader,
+      "void main(){gl_PointSize=0.0;gl_Position=vec4(0.0,0.0,0.0,1.0);}",
+    );
+    gl.compileShader(shader);
+    const src = String(ext.getTranslatedShaderSource(shader) ?? "");
+    gl.deleteShader(shader);
+    if (!src) return { supported: true, translatedLength: 0, dialect: null };
+    return {
+      supported: true,
+      translatedLength: src.length,
+      dialect: classifyTranslatedShader(src),
+    };
+  } catch (error) {
+    return {
+      supported: false,
+      translatedLength: null,
+      dialect: null,
+      error: error instanceof Error ? error.message : "WEBGL_debug_shaders error",
+    };
+  }
+}
+
 async function collectWebGlGpuProbe(): Promise<WebGlGpuProbeData> {
   const c1 = document.createElement("canvas");
   const c2 = document.createElement("canvas");
@@ -873,6 +924,17 @@ async function collectWebGlGpuProbe(): Promise<WebGlGpuProbeData> {
   );
 
   const activeGl = (gl2 as unknown as WebGLRenderingContext | null) ?? gl1;
+
+  let shadingLanguageVersion: string | null = null;
+  try {
+    if (activeGl) {
+      shadingLanguageVersion =
+        String(activeGl.getParameter(activeGl.SHADING_LANGUAGE_VERSION) ?? "") || null;
+    }
+  } catch {
+    shadingLanguageVersion = null;
+  }
+  const debugShaders = collectDebugShaders(gl1 ?? activeGl);
 
   let vendor: string | null = null;
   let renderer: string | null = null;
@@ -1150,6 +1212,8 @@ async function collectWebGlGpuProbe(): Promise<WebGlGpuProbeData> {
     gl2UnmaskedVendor: gl2Unmasked.vendor,
     gl2UnmaskedRenderer: gl2Unmasked.renderer,
     gl1Gl2Mismatch,
+    shadingLanguageVersion,
+    debugShaders,
     readPixelsProbe,
     webgpu,
   };
@@ -1957,6 +2021,16 @@ function collectJsEngine(): OsEnvProbeData["jsEngine"] {
   const hasNavigatorTaintEnabled =
     typeof navigator !== "undefined" &&
     typeof (navigator as { taintEnabled?: unknown }).taintEnabled === "function";
+  // SpiderMonkey додає до кожного Error власні fileName/lineNumber/columnNumber;
+  // у V8 їх немає.
+  let errorGeckoProps: boolean | null = null;
+  try {
+    const probeErr = new Error("gecko_props") as Error & Record<string, unknown>;
+    errorGeckoProps =
+      "fileName" in probeErr && "lineNumber" in probeErr && "columnNumber" in probeErr;
+  } catch {
+    errorGeckoProps = null;
+  }
 
   return {
     detectedEngine,
@@ -1971,6 +2045,7 @@ function collectJsEngine(): OsEnvProbeData["jsEngine"] {
     hasToSource: false,
     errorStackTraceLimit,
     hasNavigatorTaintEnabled,
+    errorGeckoProps,
   };
 }
 
@@ -2364,6 +2439,11 @@ async function collectOsEnvProbe(): Promise<OsEnvProbeData> {
             matchMediaQuery(`(min-color: ${bitsPerChannel})`)
           : null,
       documentHidden: document.visibilityState === "hidden",
+      // Window Management API: boolean у Chromium, відсутній у Firefox.
+      isExtended:
+        typeof (scr as { isExtended?: unknown } | undefined)?.isExtended === "boolean"
+          ? Boolean((scr as { isExtended?: boolean }).isExtended)
+          : null,
     },
     scrollbarWidth: collectScrollbarWidth(),
     mediaCapabilities,

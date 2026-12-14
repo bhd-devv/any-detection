@@ -233,6 +233,29 @@ export function analyzeHardwareSignals(input: {
     );
   }
 
+  // 1a. Canvas colorSpace: Chromium виконує запит { colorSpace: "display-p3" },
+  // Firefox (без підтримки широкої гами у 2D) повертає "srgb".
+  if (canvas.supported && canvas.colorSpace) {
+    const cs = canvas.colorSpace.toLowerCase();
+    const csLeak =
+      (claimedBrowser === "firefox" && cs === "display-p3") ||
+      (claimedBrowser === "chrome" && cs === "srgb");
+    if (csLeak) {
+      checks.push(
+        makeCheck(
+          "canvas_colorspace_browser_mismatch",
+          "canvas_fp",
+          "inaccuracy",
+          `Canvas colorSpace "${canvas.colorSpace}" не відповідає ${claimedBrowser === "firefox" ? "Firefox" : "Chrome"}`,
+          claimedBrowser === "firefox"
+            ? "На запит getContext('2d', { colorSpace: 'display-p3' }) контекст повернув display-p3. Firefox цього не підтримує й лишає srgb — ознака рушія Blink під Firefox UA."
+            : "На запит getContext('2d', { colorSpace: 'display-p3' }) контекст лишився srgb. Chrome 111+ завжди виконує цей запит — ознака іншого рушія під Chrome UA.",
+          canvasDetails,
+        ),
+      );
+    }
+  }
+
   // 1b. Одна сцена через різні API читання (детермінований шум на краях
   // не дає різниці між двома рендерами, але часто вбудований лише в частину API).
   if (canvasCrossApi && canvasCrossApi.mainHash) {
@@ -379,6 +402,17 @@ export function analyzeHardwareSignals(input: {
       label: "Shader HighFloat (V/F)",
       value: `${webgl.shaderPrecision.vertexHighFloat ?? "?"} | ${webgl.shaderPrecision.fragmentHighFloat ?? "?"}`,
     },
+    ...(webgl.shadingLanguageVersion
+      ? [{ label: "SHADING_LANGUAGE_VERSION", value: webgl.shadingLanguageVersion }]
+      : []),
+    ...(webgl.debugShaders?.supported
+      ? [
+          {
+            label: "WEBGL_debug_shaders",
+            value: `${webgl.debugShaders.dialect ?? "—"} (${webgl.debugShaders.translatedLength ?? "?"} B)`,
+          },
+        ]
+      : []),
     {
       label: "WebGPU",
       value: webgl.webgpu.adapterAvailable
@@ -609,6 +643,58 @@ export function analyzeHardwareSignals(input: {
           webglDetails,
         ),
       );
+    }
+
+    // Перекладений шейдер видає справжній графічний бекенд: Metal існує лише на
+    // Apple, HLSL (D3D) — лише на Windows. Решту (GLSL/SPIR-V) не судимо.
+    const shaderDialect = webgl.debugShaders?.dialect ?? null;
+    if (
+      (shaderDialect === "metal" &&
+        (claimedOs === "windows" || claimedOs === "linux" || claimedOs === "android")) ||
+      (shaderDialect === "hlsl" &&
+        (claimedOs === "macos" ||
+          claimedOs === "ios" ||
+          claimedOs === "linux" ||
+          claimedOs === "android"))
+    ) {
+      checks.push(
+        makeCheck(
+          "webgl_debug_shaders_os_mismatch",
+          "webgl_webgpu",
+          "problem",
+          `Компілятор шейдерів WebGL видає ${shaderDialect === "metal" ? "Metal (macOS)" : "HLSL/Direct3D (Windows)"} замість ${claimedOs}`,
+          `WEBGL_debug_shaders.getTranslatedShaderSource() повернув ${shaderDialect === "metal" ? "Metal-шейдер (metal_stdlib)" : "HLSL-шейдер (SV_Position)"}, що можливо лише на ${shaderDialect === "metal" ? "macOS/iOS" : "Windows"}. Справжній графічний бекенд ОС не збігається із заявленою ${claimedOs}, навіть якщо UNMASKED_RENDERER підмінено.`,
+          webglDetails,
+        ),
+      );
+    }
+
+    const slv = webgl.shadingLanguageVersion ?? "";
+    if (slv) {
+      const hasChromium = /chromium/i.test(slv);
+      if (claimedBrowser === "firefox" && hasChromium) {
+        checks.push(
+          makeCheck(
+            "webgl_shading_lang_browser_mismatch",
+            "webgl_webgpu",
+            "problem",
+            "SHADING_LANGUAGE_VERSION містить Chromium під Firefox UA",
+            `WebGL повідомляє "${slv}". Позначка Chromium є лише у Blink — Firefox віддає "WebGL GLSL ES x.xx" без неї.`,
+            webglDetails,
+          ),
+        );
+      } else if (claimedBrowser === "chrome" && !hasChromium && /webgl glsl es/i.test(slv)) {
+        checks.push(
+          makeCheck(
+            "webgl_shading_lang_browser_mismatch",
+            "webgl_webgpu",
+            "inaccuracy",
+            "SHADING_LANGUAGE_VERSION без позначки Chromium під Chrome UA",
+            `WebGL повідомляє "${slv}". Chrome завжди додає "(OpenGL ES GLSL ES x.x Chromium)" — рядок схожий на Firefox або на ручну підміну getParameter.`,
+            webglDetails,
+          ),
+        );
+      }
     }
 
     if (
@@ -1373,7 +1459,29 @@ export function analyzeHardwareSignals(input: {
     },
   ];
 
-  if (
+  // Голос за замовчуванням — системний голос ОС, тому навіть один
+  // дефолтний голос чужої ОС є конфліктом (поріг >= 2 його не ловить).
+  const defVoiceName = voices.defaultVoiceName ?? "";
+  const defVoiceMicrosoft = /\bmicrosoft\b/i.test(defVoiceName);
+  const defVoiceApple =
+    voices.defaultVoiceName != null && voices.appleMatches.includes(voices.defaultVoiceName);
+  const defVoiceConflict =
+    (defVoiceMicrosoft &&
+      (claimedOs === "macos" || claimedOs === "ios" || claimedOs === "linux" || claimedOs === "android")) ||
+    (defVoiceApple && (claimedOs === "windows" || claimedOs === "linux" || claimedOs === "android"));
+
+  if (defVoiceConflict) {
+    checks.push(
+      makeCheck(
+        "voices_os_mismatch",
+        "os_env_engine",
+        "problem",
+        `Голос за замовчуванням належить ${defVoiceMicrosoft ? "Windows" : "macOS"}, а заявлено ${claimedOs}`,
+        `speechSynthesis повертає системний голос за замовчуванням "${defVoiceName}" (${defVoiceMicrosoft ? "Microsoft SAPI/OneCore" : "Apple"}), що не відповідає ОС профілю.`,
+        voicesDetails,
+      ),
+    );
+  } else if (
     claimedOs === "windows" &&
     (voices.appleMatches.length >= 2 ||
       (voices.windowsMatches.length === 0 && voices.linuxMatches.length >= 2))
@@ -1466,6 +1574,20 @@ export function analyzeHardwareSignals(input: {
       : []),
   ];
 
+  // screen.isExtended (Window Management API) існує лише в Chromium.
+  if (claimedBrowser === "firefox" && typeof screen.isExtended === "boolean") {
+    checks.push(
+      makeCheck(
+        "screen_isextended_browser_leak",
+        "os_env_engine",
+        "problem",
+        "screen.isExtended присутній під Firefox UA",
+        `screen.isExtended = ${screen.isExtended}. Цю властивість Window Management API реалізує лише Chromium; у Firefox вона undefined — витік рушія Blink.`,
+        screenDetails,
+      ),
+    );
+  }
+
   // У фоновій вкладці Chrome віддає outerWidth/outerHeight = 0 — це не
   // ознака headless, тому нульові outer-розміри враховуємо лише на видимій сторінці.
   const outerZero = screen.outerWidth <= 0 || screen.outerHeight <= 0;
@@ -1489,21 +1611,33 @@ export function analyzeHardwareSignals(input: {
       ),
     );
   } else if (
-    claimedOs === "windows" &&
-    ((screen.availHeight === screen.height && screen.availWidth === screen.width) ||
-      (!outerZero &&
-        screen.outerWidth === screen.innerWidth &&
-        screen.outerHeight === screen.innerHeight))
+    (claimedOs === "windows" &&
+      ((screen.availHeight === screen.height && screen.availWidth === screen.width) ||
+        (!outerZero &&
+          screen.outerWidth === screen.innerWidth &&
+          screen.outerHeight === screen.innerHeight))) ||
+    // macOS: поза повноекранним режимом рядок меню завжди зменшує availHeight
+    // (1050/1080 у Chrome, 1004/1080 у Firefox). Fullscreen (outer≈inner)
+    // і фонову вкладку не судимо.
+    (claimedOs === "macos" &&
+      !outerZero &&
+      screen.outerHeight - screen.innerHeight > 1 &&
+      screen.availHeight === screen.height)
   ) {
+    const isMac = claimedOs === "macos";
     checks.push(
       makeCheck(
         "screen_headless_like",
         "os_env_engine",
         "inaccuracy",
-        "Відсутні рамки вікна або панель задач на Windows (headless/fullscreen ознака)",
-        screen.availHeight === screen.height
-          ? "screen.availHeight === screen.height (на Windows зазвичай менше через taskbar)."
-          : "outerWidth/outerHeight дорівнюють innerWidth/innerHeight (відсутній UI браузера або повноекранний режим).",
+        isMac
+          ? "Відсутній рядок меню macOS у screen.availHeight (headless/контейнер)"
+          : "Відсутні рамки вікна або панель задач на Windows (headless/fullscreen ознака)",
+        isMac
+          ? "screen.availHeight === screen.height поза повноекранним режимом. На macOS рядок меню зменшує availHeight; рівність буває лише при автоприховуванні рядка меню або в headless/віртуальному дисплеї."
+          : screen.availHeight === screen.height
+            ? "screen.availHeight === screen.height (на Windows зазвичай менше через taskbar)."
+            : "outerWidth/outerHeight дорівнюють innerWidth/innerHeight (відсутній UI браузера або повноекранний режим).",
         screenDetails,
       ),
     );
@@ -1582,6 +1716,14 @@ export function analyzeHardwareSignals(input: {
       label: "nullPropertyError / stackTraceLimit / taintEnabled",
       value: `${jsEngine.nullPropertyError ?? "—"} (limit=${jsEngine.errorStackTraceLimit ?? "—"}, taint=${jsEngine.hasNavigatorTaintEnabled ?? "—"})`,
     },
+    ...(typeof jsEngine.errorGeckoProps === "boolean"
+      ? [
+          {
+            label: "Error.fileName/lineNumber/columnNumber",
+            value: jsEngine.errorGeckoProps ? "є (SpiderMonkey)" : "немає (V8)",
+          },
+        ]
+      : []),
   ];
 
   const nullErr = jsEngine.nullPropertyError ?? "";
@@ -1601,12 +1743,18 @@ export function analyzeHardwareSignals(input: {
     ((claimedBrowser === "chrome" && jsEngine.hasNavigatorTaintEnabled) ||
       (claimedBrowser === "firefox" && !jsEngine.hasNavigatorTaintEnabled));
 
+  const geckoErrorPropsMismatch =
+    typeof jsEngine.errorGeckoProps === "boolean" &&
+    ((claimedBrowser === "chrome" && jsEngine.errorGeckoProps) ||
+      (claimedBrowser === "firefox" && !jsEngine.errorGeckoProps));
+
   // Chrome — лише V8, Firefox — лише SpiderMonkey; будь-який інший рушій
   // (other) під заявою одного з них — підміна.
   const engineMismatch =
     toSourceMismatch ||
     stackLimitMismatch ||
     taintMismatch ||
+    geckoErrorPropsMismatch ||
     (claimedBrowser === "chrome" &&
       (jsEngine.detectedEngine === "spidermonkey" || jsEngine.detectedEngine === "other")) ||
     (claimedBrowser === "firefox" &&
@@ -2461,6 +2609,46 @@ export function analyzeHardwareSignals(input: {
           [
             { label: "Попередній WebGL", value: previousFingerprints.webglReadPixelsHash },
             { label: "Поточний WebGL", value: webgl.readPixelsProbe.hash1 },
+          ],
+        ),
+      );
+    }
+    const currentRectsHash = fontsAndRects.clientRects.hash ?? null;
+    if (
+      previousFingerprints.clientRectsHash &&
+      currentRectsHash &&
+      previousFingerprints.clientRectsHash !== currentRectsHash
+    ) {
+      checks.push(
+        makeCheck(
+          "clientrects_cross_session_drift",
+          "fonts_rects",
+          isFx ? "inaccuracy" : "problem",
+          "Геометрія DOMRect змінилася між запусками в тому самому браузері",
+          `Попередній хеш ${previousFingerprints.clientRectsHash} ≠ поточний ${currentRectsHash} при незмінних UA/GPU/DPR — ознака сесійно-детермінованого шуму getBoundingClientRect/getClientRects.`,
+          [
+            { label: "Попередній DOMRect", value: previousFingerprints.clientRectsHash },
+            { label: "Поточний DOMRect", value: currentRectsHash },
+          ],
+        ),
+      );
+    }
+    const currentSvgHash = svgMetrics.svgHash ?? null;
+    if (
+      previousFingerprints.svgHash &&
+      currentSvgHash &&
+      previousFingerprints.svgHash !== currentSvgHash
+    ) {
+      checks.push(
+        makeCheck(
+          "svg_cross_session_drift",
+          "fonts_rects",
+          isFx ? "inaccuracy" : "problem",
+          "Метрики SVG змінилися між запусками в тому самому браузері",
+          `Попередній хеш ${previousFingerprints.svgHash} ≠ поточний ${currentSvgHash} при незмінних UA/GPU/DPR — ознака сесійного шуму getBBox/getComputedTextLength.`,
+          [
+            { label: "Попередній SVG", value: previousFingerprints.svgHash },
+            { label: "Поточний SVG", value: currentSvgHash },
           ],
         ),
       );
