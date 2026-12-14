@@ -136,3 +136,7 @@ npm run build
 │           ├── auth/me/route.ts      # GET поточна сесія
 │           └── ai/ping/route.ts      # POST тестовий запит до sub2api
 ```
+
+## Ліцензія
+
+[MIT](LICENSE)
