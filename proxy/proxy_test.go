@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"encoding/binary"
 	"io"
 	"net"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -38,12 +41,18 @@ func TestParseClientHelloGREASEFilterInSigAlgs(t *testing.T) {
 	var exts []byte
 	// SNI (0x0000)
 	exts = appendExt(exts, 0x0000, []byte{0x00, 0x03, 0x00, 0x00, 0x00})
+	// supported_groups (0x000a): GREASE 0x2a2a + X25519MLKEM768 (0x11ec) + X25519 (0x001d)
+	exts = appendExt(exts, 0x000a, []byte{0x00, 0x06, 0x2a, 0x2a, 0x11, 0xec, 0x00, 0x1d})
 	// signature_algorithms (0x000d): GREASE 0xaaaa + 0x0403 + 0x0804
 	exts = appendExt(exts, 0x000d, []byte{0x00, 0x06, 0xaa, 0xaa, 0x04, 0x03, 0x08, 0x04})
 	// ALPN (0x0010): "h2"
 	exts = appendExt(exts, 0x0010, []byte{0x00, 0x03, 0x02, 'h', '2'})
+	// compress_certificate (0x001b): len=2, brotli=0x0002
+	exts = appendExt(exts, 0x001b, []byte{0x02, 0x00, 0x02})
 	// supported_versions (0x002b): 0x0304 (TLS 1.3)
 	exts = appendExt(exts, 0x002b, []byte{0x02, 0x03, 0x04})
+	// encrypted_client_hello (0xfe0d)
+	exts = appendExt(exts, 0xfe0d, []byte{0x00})
 
 	extLen := make([]byte, 2)
 	binary.BigEndian.PutUint16(extLen, uint16(len(exts)))
@@ -73,8 +82,68 @@ func TestParseClientHelloGREASEFilterInSigAlgs(t *testing.T) {
 	if fp.ALPN != "h2" || fp.TLSVersion != "TLS 1.3" {
 		t.Fatalf("unexpected ALPN=%q TLSVersion=%q", fp.ALPN, fp.TLSVersion)
 	}
-	if fp.CiphersCount != 2 || fp.ExtensionsCount != 4 {
+	if fp.CiphersCount != 2 || fp.ExtensionsCount != 7 {
 		t.Fatalf("unexpected counts ciphers=%d exts=%d", fp.CiphersCount, fp.ExtensionsCount)
+	}
+	if fp.SupportedGroupsHex != "11ec,001d" {
+		t.Fatalf("expected SupportedGroupsHex=11ec,001d, got %q", fp.SupportedGroupsHex)
+	}
+	if !fp.HasPQKeyExchange {
+		t.Fatal("expected HasPQKeyExchange=true for 0x11ec")
+	}
+	if fp.CertCompAlgs != "2" {
+		t.Fatalf("expected CertCompAlgs=2, got %q", fp.CertCompAlgs)
+	}
+	if !fp.HasECH {
+		t.Fatal("expected HasECH=true for 0xfe0d")
+	}
+
+	// Resumption & 0-RTT extensions + SessionIDLen + key_share (0x0033) + padding (0x0015) test
+	var resBody []byte
+	resBody = append(resBody, 0x03, 0x03)
+	resBody = append(resBody, make([]byte, 32)...)
+	resBody = append(resBody, 0x20) // 32-byte legacy session ID
+	resBody = append(resBody, make([]byte, 32)...)
+	resBody = append(resBody, 0x00, 0x02, 0x13, 0x01)
+	resBody = append(resBody, 0x01, 0x00)
+	var ksBuf bytes.Buffer
+	// GREASE 0x4a4a (len=1), ML-KEM 0x11ec (len=1216), X25519 0x001d (len=32)
+	var ksEntries bytes.Buffer
+	_ = binary.Write(&ksEntries, binary.BigEndian, uint16(0x4a4a))
+	_ = binary.Write(&ksEntries, binary.BigEndian, uint16(1))
+	ksEntries.WriteByte(0x00)
+	_ = binary.Write(&ksEntries, binary.BigEndian, uint16(0x11ec))
+	_ = binary.Write(&ksEntries, binary.BigEndian, uint16(1216))
+	ksEntries.Write(make([]byte, 1216))
+	_ = binary.Write(&ksEntries, binary.BigEndian, uint16(0x001d))
+	_ = binary.Write(&ksEntries, binary.BigEndian, uint16(32))
+	ksEntries.Write(make([]byte, 32))
+	_ = binary.Write(&ksBuf, binary.BigEndian, uint16(ksEntries.Len()))
+	ksBuf.Write(ksEntries.Bytes())
+
+	var resExts []byte
+	resExts = appendExt(resExts, 0x0015, make([]byte, 16))      // padding
+	resExts = appendExt(resExts, 0x0023, []byte{0x01, 0x02})    // session_ticket
+	resExts = appendExt(resExts, 0x0029, []byte{0x00})          // pre_shared_key
+	resExts = appendExt(resExts, 0x002a, []byte{})              // early_data
+	resExts = appendExt(resExts, 0x002d, []byte{0x02, 0x01, 0x00})
+	resExts = appendExt(resExts, 0x0033, ksBuf.Bytes())         // key_share
+	resExtLen := make([]byte, 2)
+	binary.BigEndian.PutUint16(resExtLen, uint16(len(resExts)))
+	resBody = append(resBody, resExtLen...)
+	resBody = append(resBody, resExts...)
+	resRec := make([]byte, 4+len(resBody))
+	resRec[0] = 0x01
+	resRec[1] = byte(len(resBody) >> 16)
+	resRec[2] = byte(len(resBody) >> 8)
+	resRec[3] = byte(len(resBody))
+	copy(resRec[4:], resBody)
+	rfp := parseClientHelloRecord(resRec)
+	if rfp == nil || rfp.SessionIDLen != 32 || !rfp.HasSessionTicket || !rfp.HasPSK || !rfp.HasEarlyData || rfp.PSKModesHex != "01,00" {
+		t.Fatalf("unexpected resumption TLS fields: %+v", rfp)
+	}
+	if !rfp.HasPadding || !rfp.HasPQKeyShare || rfp.KeyShareGroupsHex != "11ec,001d" || rfp.KeyShareTotalLen != 1248 {
+		t.Fatalf("unexpected key_share/padding fields: %+v", rfp)
 	}
 }
 
@@ -102,10 +171,13 @@ func TestH2SnooperHuffmanHPACKAndJA4H(t *testing.T) {
 	_ = binary.Write(&settingsPayload, binary.BigEndian, uint32(6291456))
 	stream.Write(makeH2Frame(0x04, 0x00, 0, settingsPayload.Bytes()))
 
-	// WINDOW_UPDATE (15663105)
+	// WINDOW_UPDATE (15663105) + stream WINDOW_UPDATE (65536)
 	var wuPayload bytes.Buffer
 	_ = binary.Write(&wuPayload, binary.BigEndian, uint32(15663105))
 	stream.Write(makeH2Frame(0x08, 0x00, 0, wuPayload.Bytes()))
+	var streamWuPayload bytes.Buffer
+	_ = binary.Write(&streamWuPayload, binary.BigEndian, uint32(65536))
+	stream.Write(makeH2Frame(0x08, 0x00, 1, streamWuPayload.Bytes()))
 
 	// HEADERS with Huffman-encoded literal names using official hpack.NewEncoder
 	var hpackBuf bytes.Buffer
@@ -118,6 +190,7 @@ func TestH2SnooperHuffmanHPACKAndJA4H(t *testing.T) {
 		{Name: "user-agent", Value: "Mozilla/5.0 Chrome/140.0.0.0"},
 		{Name: "accept-language", Value: "uk-UA,en-US;q=0.9"},
 		{Name: "cookie", Value: "b=2; a=1"},
+		{Name: "te", Value: "trailers"},
 	}
 	for _, hf := range headers {
 		if err := enc.WriteField(hf); err != nil {
@@ -154,11 +227,20 @@ func TestH2SnooperHuffmanHPACKAndJA4H(t *testing.T) {
 	if fp.PseudoOrder != "m,a,s,p" {
 		t.Fatalf("PseudoOrder=%q want m,a,s,p", fp.PseudoOrder)
 	}
-	if fp.HeaderOrder != "user-agent,accept-language,cookie" {
-		t.Fatalf("HeaderOrder=%q want user-agent,accept-language,cookie", fp.HeaderOrder)
+	if fp.HeaderOrder != "user-agent,accept-language,cookie,te" {
+		t.Fatalf("HeaderOrder=%q want user-agent,accept-language,cookie,te", fp.HeaderOrder)
 	}
-	if !strings.HasPrefix(fp.JA4H, "ge20cn02ukua_") {
-		t.Fatalf("JA4H=%q expected prefix ge20cn02ukua_", fp.JA4H)
+	if !strings.HasPrefix(fp.JA4H, "ge20cn03ukua_") {
+		t.Fatalf("JA4H=%q expected prefix ge20cn03ukua_", fp.JA4H)
+	}
+	if reqFP := snooper.Lookup("GET", "/api/check"); reqFP == nil || !reqFP.HasTeTrailers {
+		t.Fatalf("expected HasTeTrailers=true on H2 request FP: %+v", reqFP)
+	}
+	if !fp.HasInitialWindowSize || fp.InitialWindowSize != 6291456 {
+		t.Fatalf("InitialWindowSize=%d has=%v", fp.InitialWindowSize, fp.HasInitialWindowSize)
+	}
+	if fp.ConnWindowUpdateCount != 1 || fp.StreamWindowUpdateCount != 1 || fp.StreamWindowUpdates != "65536" {
+		t.Fatalf("unexpected H2 flow control counts: conn=%d stream=%d wus=%q", fp.ConnWindowUpdateCount, fp.StreamWindowUpdateCount, fp.StreamWindowUpdates)
 	}
 }
 
@@ -267,8 +349,8 @@ func TestParseSynPacketAndJA4T(t *testing.T) {
 	if !ok {
 		t.Fatal("expected Windows SYN packet to parse")
 	}
-	if rec.JA4T != "64240_2-1-3-1-1-4_1460_8" || rec.InferredOS != "Windows" {
-		t.Fatalf("Windows SYN mismatch: ja4t=%s os=%s", rec.JA4T, rec.InferredOS)
+	if rec.JA4T != "64240_2-1-3-1-1-4_1460_8" || rec.InferredOS != "Windows" || !rec.DF {
+		t.Fatalf("Windows SYN mismatch: ja4t=%s os=%s df=%v", rec.JA4T, rec.InferredOS, rec.DF)
 	}
 
 	// Linux SYN: TTL=64, Win=64240, opts=2(MSS=1460),4,8(TS),1,3(WScale=7)
@@ -282,6 +364,20 @@ func TestParseSynPacketAndJA4T(t *testing.T) {
 	recLin, ok := parseSynPacket(buildEthIPv4Syn(64, true, 64240, linOpts, 0x02), true)
 	if !ok || recLin.InferredOS != "Linux" || recLin.JA4T != "64240_2-4-8-1-3_1460_7" {
 		t.Fatalf("Linux SYN mismatch: ok=%v rec=%+v", ok, recLin)
+	}
+	if !recLin.HasTimestamp || recLin.TSVal != 1 || recLin.HasECN {
+		t.Fatalf("Linux SYN TSval/ECN mismatch: ts=%v tsval=%d ecn=%v", recLin.HasTimestamp, recLin.TSVal, recLin.HasECN)
+	}
+
+	// ECN (ECE+CWR=0xc2) + zero TSval SYN packet
+	zeroTsOpts := []byte{
+		2, 4, 0x05, 0xb4,
+		8, 10, 0, 0, 0, 0, 0, 0, 0, 0,
+		1, 1,
+	}
+	recEcn, ok := parseSynPacket(buildEthIPv4Syn(64, false, 64240, zeroTsOpts, 0xc2), true)
+	if !ok || !recEcn.HasECN || !recEcn.HasTimestamp || recEcn.TSVal != 0 || recEcn.DF {
+		t.Fatalf("ECN/zero-TSval SYN mismatch: ok=%v rec=%+v", ok, recEcn)
 	}
 
 	// macOS SYN: TTL=64, Win=65535, opts=2,1,3(6),1,1,8,4
@@ -340,5 +436,191 @@ func TestParseSynPacketAndJA4T(t *testing.T) {
 	cache.Put(rec)
 	if got := cache.Lookup(net.ParseIP("198.51.100.42"), 51234); got == nil || got.JA4T != rec.JA4T {
 		t.Fatalf("cache lookup failed: got=%+v", got)
+	}
+}
+
+func appendQuicTPVarint(dst []byte, id uint64, val []byte) []byte {
+	encVarint := func(v uint64) []byte {
+		if v <= 63 {
+			return []byte{byte(v)}
+		}
+		if v <= 16383 {
+			return []byte{byte(0x40 | (v >> 8)), byte(v)}
+		}
+		return []byte{byte(0x80 | (v >> 24)), byte(v >> 16), byte(v >> 8), byte(v)}
+	}
+	dst = append(dst, encVarint(id)...)
+	dst = append(dst, encVarint(uint64(len(val)))...)
+	return append(dst, val...)
+}
+
+func TestParseQuicInitialPacketV1AndRawExts(t *testing.T) {
+	// Build minimal TLS ClientHello with ALPN h3, ALPS 0x44cd, and quic_transport_parameters 0x0039
+	var tp []byte
+	tp = appendQuicTPVarint(tp, 0x01, []byte{0x80, 0x00, 0x75, 0x30}) // max_idle_timeout = 30000
+	tp = appendQuicTPVarint(tp, 0x04, []byte{0x80, 0xf0, 0x00, 0x00}) // initial_max_data = 15728640
+	tp = appendQuicTPVarint(tp, 0x2ab2, nil)                          // grease_quic_bit
+	tp = appendQuicTPVarint(tp, 0x4752, nil)                          // google quic param
+
+	var exts []byte
+	exts = appendExt(exts, 0x0000, []byte{0x00, 0x03, 0x00, 0x00, 0x00})
+	exts = appendExt(exts, 0x0010, []byte{0x00, 0x03, 0x02, 'h', '3'})
+	exts = appendExt(exts, 0x002b, []byte{0x02, 0x03, 0x04})
+	exts = appendExt(exts, 0x0039, tp)
+	exts = appendExt(exts, 0x44cd, []byte{0x00})
+
+	var body []byte
+	body = append(body, 0x03, 0x03)
+	body = append(body, make([]byte, 32)...)
+	body = append(body, 0x00)
+	body = append(body, 0x00, 0x02, 0x13, 0x01) // cipher 0x1301
+	body = append(body, 0x01, 0x00)             // compression null
+	extLen := make([]byte, 2)
+	binary.BigEndian.PutUint16(extLen, uint16(len(exts)))
+	body = append(body, extLen...)
+	body = append(body, exts...)
+
+	ch := make([]byte, 4+len(body))
+	ch[0] = 0x01
+	ch[1] = byte(len(body) >> 16)
+	ch[2] = byte(len(body) >> 8)
+	ch[3] = byte(len(body))
+	copy(ch[4:], body)
+
+	if tlsFP := parseClientHelloRecord(ch); tlsFP == nil || tlsFP.RawExtsOrderHex != "0000,0010,002b,0039,44cd" {
+		t.Fatalf("unexpected RawExtsOrderHex: %+v", tlsFP)
+	}
+
+	// Wrap ClientHello in QUIC CRYPTO frame (0x06, offset=0, length)
+	var plaintext []byte
+	plaintext = append(plaintext, 0x06, 0x00)
+	plaintext = append(plaintext, byte(0x40|(len(ch)>>8)), byte(len(ch)))
+	plaintext = append(plaintext, ch...)
+
+	dcid := []byte{0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57, 0x08}
+	pnLen := 2
+	pnBytes := []byte{0x00, 0x01}
+	pktLen := uint16(pnLen + len(plaintext) + 16)
+
+	var hdr []byte
+	hdr = append(hdr, 0xc0|byte(pnLen-1))       // Long header Initial, pnLen=2
+	hdr = append(hdr, 0x00, 0x00, 0x00, 0x01)   // QUIC v1
+	hdr = append(hdr, byte(len(dcid)))
+	hdr = append(hdr, dcid...)
+	hdr = append(hdr, 0x00)                     // SCID len = 0
+	hdr = append(hdr, 0x00)                     // Token len = 0
+	hdr = append(hdr, byte(0x40|(pktLen>>8)), byte(pktLen))
+	pnOffset := len(hdr)
+	hdr = append(hdr, pnBytes...)
+
+	key, iv, hp, ok := deriveQuicInitialKeys(quicVersion1, dcid)
+	if !ok {
+		t.Fatal("deriveQuicInitialKeys failed")
+	}
+	nonce := append([]byte(nil), iv...)
+	for i := 0; i < pnLen; i++ {
+		nonce[len(nonce)-pnLen+i] ^= pnBytes[i]
+	}
+	aesBlock, _ := aes.NewCipher(key)
+	gcm, _ := cipher.NewGCM(aesBlock)
+	ciphertext := gcm.Seal(nil, nonce, plaintext, hdr)
+
+	pkt := append(append([]byte(nil), hdr...), ciphertext...)
+	hpBlock, _ := aes.NewCipher(hp)
+	mask := make([]byte, aes.BlockSize)
+	hpBlock.Encrypt(mask, pkt[pnOffset+4:pnOffset+20])
+	pkt[0] ^= mask[0] & 0x0f
+	for i := 0; i < pnLen; i++ {
+		pkt[pnOffset+i] ^= mask[1+i]
+	}
+
+	qfp := parseQuicInitialPacket(pkt)
+	if qfp == nil {
+		t.Fatal("expected parsed QUICFingerprint")
+	}
+	if !strings.HasPrefix(qfp.JA4, "q13d0105h3_") {
+		t.Fatalf("unexpected QUIC JA4: %s", qfp.JA4)
+	}
+	if qfp.InitialMaxData != 15728640 || qfp.MaxIdleTimeout != 30000 || !qfp.HasGreaseBit || !qfp.HasGoogleParam {
+		t.Fatalf("unexpected QUIC transport params: %+v", qfp)
+	}
+
+	// Strip untrusted headers test
+	h := http.Header{}
+	h.Set("X-NAV-Accept", "foo")
+	h.Set("X-QUIC-JA4", "bar")
+	h.Set("User-Agent", "ok")
+	stripUntrustedHeaders(h)
+	if h.Get("X-NAV-Accept") != "" || h.Get("X-QUIC-JA4") != "" || h.Get("User-Agent") != "ok" {
+		t.Fatalf("stripUntrustedHeaders failed: %+v", h)
+	}
+
+	// Test NAT-safe cache isolation & QUIC pending cap
+	navs := newNavCache()
+	navs.set("1.2.3.4", "Chrome/158", &NavFingerprint{Accept: "text/html,image/avif"})
+	navs.set("1.2.3.4", "Firefox/162", &NavFingerprint{Accept: "text/html,*/*"})
+	if n1 := navs.get("1.2.3.4", "Chrome/158"); n1 == nil || !strings.Contains(n1.Accept, "image/avif") {
+		t.Fatalf("navCache Chrome entry corrupted under same IP: %+v", n1)
+	}
+	if n2 := navs.get("1.2.3.4", "Firefox/162"); n2 == nil || !strings.Contains(n2.Accept, "*/*") {
+		t.Fatalf("navCache Firefox entry corrupted under same IP: %+v", n2)
+	}
+
+	orders := newTlsOrderCache()
+	_, c1 := orders.observe("1.2.3.4", "t13d1516h2_8daaf6152771_e5627efa2ab1", "0000,0017")
+	_, c2 := orders.observe("1.2.3.4", "t13d1714h2_5b57614c22b0_71212a36731a", "000d,0010")
+	chg, c3 := orders.observe("1.2.3.4", "t13d1714h2_5b57614c22b0_71212a36731a", "000d,0010")
+	if c1 != 1 || c2 != 1 || c3 != 2 || chg == nil || *chg {
+		t.Fatalf("tlsOrderCache failed NAT isolation: c1=%d c2=%d c3=%d chg=%v", c1, c2, c3, chg)
+	}
+
+	qc := newQuicCache()
+	qc.mu.Lock()
+	for i := 0; i < maxQuicCryptoPending+10; i++ {
+		qc.pending[string(rune('a'+i%26))+string(rune('0'+i))] = &quicCryptoAssembler{
+			chunks:    map[uint64][]byte{0: {0x01}},
+			updatedAt: time.Now(),
+		}
+	}
+	qc.mu.Unlock()
+	qc.feedPacket("1.2.3.4", pkt)
+	qc.mu.Lock()
+	pendingLen := len(qc.pending)
+	qc.mu.Unlock()
+	if pendingLen > maxQuicCryptoPending {
+		t.Fatalf("quicCache.pending exceeded cap: %d > %d", pendingLen, maxQuicCryptoPending)
+	}
+
+	// Test quicCache NAT disambiguation between Chrome and Firefox on same IP
+	qcNat := newQuicCache()
+	qcNat.set("9.9.9.9", &QUICFingerprint{
+		JA4:            "q13d0204h3_1301_000a",
+		JA4Raw:         "q13d0204h3_1301_000a,44cd_0403",
+		HasGoogleParam: true,
+	})
+	qcNat.set("9.9.9.9", &QUICFingerprint{
+		JA4:          "q13d0205h3_1301_001c",
+		JA4Raw:       "q13d0205h3_1301_001c,0022_0403",
+		HasGreaseBit: false,
+	})
+	gotCh := qcNat.getForTLS("9.9.9.9", &TLSFingerprint{HasGREASE: true, JA4Raw: "t13d1516h2_1301_44cd_0403"})
+	gotFf := qcNat.getForTLS("9.9.9.9", &TLSFingerprint{HasGREASE: false, JA4Raw: "t13d1715h2_1301_001c,0022_0403"})
+	gotUnk := qcNat.getForTLS("9.9.9.9", &TLSFingerprint{HasGREASE: false, JA4Raw: "t13d0905h2_1301_000a_0403"})
+	if gotCh == nil || !gotCh.HasGoogleParam || gotFf == nil || gotFf.HasGoogleParam || gotUnk != nil {
+		t.Fatalf("quicCache.getForTLS NAT match failed: ch=%v ff=%v unk=%v", gotCh, gotFf, gotUnk)
+	}
+
+	// Test HPACK Huffman literal counting (RFC 7541)
+	// Literal without indexing, new name "x" (non-huffman: 0x01 'x') + value "hi" (huffman bit 0x80, len 2)
+	blockMixed := []byte{0x00, 0x01, 'x', 0x82, 0xaa, 0xbb}
+	lit1, huf1 := inspectHpackHuffman(blockMixed)
+	if lit1 != 2 || huf1 != 1 {
+		t.Fatalf("inspectHpackHuffman mixed failed: lit=%d huf=%d", lit1, huf1)
+	}
+	// Plain ASCII without Huffman: indexed name (0x41 -> idx=1), plain value "ok"
+	blockPlain := []byte{0x41, 0x02, 'o', 'k', 0x42, 0x03, 'f', 'o', 'o'}
+	lit2, huf2 := inspectHpackHuffman(blockPlain)
+	if lit2 != 2 || huf2 != 0 {
+		t.Fatalf("inspectHpackHuffman plain failed: lit=%d huf=%d", lit2, huf2)
 	}
 }

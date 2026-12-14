@@ -44,6 +44,7 @@ export function analyzeAutomationSignals(input: {
 }): NetworkCheck[] {
   const checks: NetworkCheck[] = [];
   const { webdriver, cdp, headlessEnv, permissions, behavior } = input.submission;
+  const claimedBrowser = input.claimedBrowser ?? "unsupported";
   const claimedOs = input.claimedOs ?? "other";
 
   // ---------------------------------------------------------------------------
@@ -106,6 +107,13 @@ export function analyzeAutomationSignals(input: {
   if (webdriver.documentAttributes.length > 0) {
     wdReasons.push(`DOM-атрибути: ${webdriver.documentAttributes.join(", ")}`);
   }
+  if (
+    webdriver.protoWebdriverDescValid === false &&
+    webdriver.protoWebdriverIssues &&
+    webdriver.protoWebdriverIssues.length > 0
+  ) {
+    wdReasons.push(...webdriver.protoWebdriverIssues);
+  }
 
   if (wdReasons.length > 0) {
     checks.push(
@@ -131,6 +139,23 @@ export function analyzeAutomationSignals(input: {
     );
   }
 
+  if (webdriver.firefoxAutomationArtifacts && webdriver.firefoxAutomationArtifacts.length > 0) {
+    checks.push(
+      makeCheck(
+        "firefox_automation_detected",
+        "automation_cdp",
+        "problem",
+        "Виявлено артефакти автоматизації Firefox (Marionette / Juggler / BiDi)",
+        `Виявлено глобальні змінні Firefox-драйвера: ${webdriver.firefoxAutomationArtifacts.join(", ")}.`,
+        [
+          {
+            label: "Firefox артефакти",
+            value: webdriver.firefoxAutomationArtifacts.join(", "),
+          },
+        ],
+      ),
+    );
+  }
   if (webdriver.cdpBindingGlobals.length > 0) {
     checks.push(
       makeCheck(
@@ -173,6 +198,14 @@ export function analyzeAutomationSignals(input: {
       label: "Error.name lookups",
       value: `${cdp.errorNameGetterCount} (${cdp.extraNameLookupsDetected ? "аномалія >1" : "норма"})`,
     },
+    ...(cdp.domElementIdGetterTriggered !== undefined
+      ? [
+          {
+            label: "DOM div.id getter",
+            value: cdp.domElementIdGetterTriggered ? "спрацював" : "не спрацював",
+          },
+        ]
+      : []),
     {
       label: "sourceUrl / click stack",
       value:
@@ -199,6 +232,9 @@ export function analyzeAutomationSignals(input: {
     if (cdp.extraNameLookupsDetected) {
       triggers.push(`Error.name викликано ${cdp.errorNameGetterCount} раз(и)`);
     }
+    if (cdp.domElementIdGetterTriggered) {
+      triggers.push("DOM element id getter");
+    }
     checks.push(
       makeCheck(
         "cdp_inspection_observed",
@@ -215,6 +251,9 @@ export function analyzeAutomationSignals(input: {
     if (cdp.prepareStackTraceTriggered) triggers.push("Error.prepareStackTrace (Chrome 137+)");
     if (cdp.extraNameLookupsDetected) {
       triggers.push(`Error.name викликано ${cdp.errorNameGetterCount} раз(и)`);
+    }
+    if (cdp.domElementIdGetterTriggered) {
+      triggers.push("DOM element id getter");
     }
     if (allSourceUrlLeaks.length > 0) {
       triggers.push(`фрейми автоматизації в Error.stack (${allSourceUrlLeaks[0]})`);
@@ -341,6 +380,28 @@ export function analyzeAutomationSignals(input: {
     );
   }
 
+  if (cdp.navTiming?.supported && cdp.navTiming.anomalous) {
+    checks.push(
+      makeCheck(
+        "nav_timing_anomaly",
+        "automation_cdp",
+        "inaccuracy",
+        "Аномальні таймінги PerformanceNavigationTiming",
+        `Порушено монотонність навігації: fetchStart=${cdp.navTiming.fetchStart} мс, responseEnd=${cdp.navTiming.responseEnd} мс, transferSize=${cdp.navTiming.transferSize} B — ознака синтетичної підміни документа або збою перехоплення.`,
+        [
+          {
+            label: "fetchStart / responseEnd",
+            value: `${cdp.navTiming.fetchStart ?? "—"} / ${cdp.navTiming.responseEnd ?? "—"} мс`,
+          },
+          {
+            label: "transferSize / duration",
+            value: `${cdp.navTiming.transferSize ?? "—"} B / ${cdp.navTiming.duration ?? "—"} мс`,
+          },
+        ],
+      ),
+    );
+  }
+
   // ---------------------------------------------------------------------------
   // 4. Headless Chrome, Plugins Array, Viewport & ActiveText OS Leak
   // ---------------------------------------------------------------------------
@@ -431,6 +492,48 @@ export function analyzeAutomationSignals(input: {
       "лише Chromium без Google Chrome у fullVersionList (Chrome for Testing / Playwright Chromium)",
     );
   }
+  if (
+    claimedBrowser === "chrome" &&
+    permissions.notificationPermission === "denied" &&
+    permissions.permissionsQueryState === "denied"
+  ) {
+    softHeadlessReasons.push(
+      "Notification.permission === 'denied' за замовчуванням (характерно для Headless Chrome)",
+    );
+  }
+
+  if (
+    claimedBrowser === "chrome" &&
+    !isMobile &&
+    headlessEnv.windowChromeShape?.present &&
+    (headlessEnv.windowChromeShape.csiNative === false ||
+      headlessEnv.windowChromeShape.hasRuntimeOnMessage === true)
+  ) {
+    const wcLeak = headlessEnv.windowChromeShape.hasRuntimeOnMessage === true;
+    checks.push(
+      makeCheck(
+        "window_chrome_tampered",
+        "automation_cdp",
+        wcLeak ? "problem" : "inaccuracy",
+        wcLeak
+          ? "Витік фейкового window.chrome.runtime на сторінці"
+          : "Фейковий або перевизначений об'єкт window.chrome",
+        wcLeak
+          ? "window.chrome.runtime.onMessage доступний у контексті звичайної сторінки — типовий слід stealth-підміни window.chrome."
+          : "window.chrome.csi не є нативною функцією — ознака ручної інжекції window.chrome у headless-середовищі.",
+        [
+          {
+            label: "window.chrome ключі",
+            value: String(headlessEnv.windowChromeShape.ownKeysCount),
+          },
+          {
+            label: "csi native / runtime.onMessage",
+            value: `${String(headlessEnv.windowChromeShape.csiNative)} / ${String(headlessEnv.windowChromeShape.hasRuntimeOnMessage ?? false)}`,
+          },
+        ],
+      ),
+    );
+  }
 
   if (hardHeadlessReasons.length > 0) {
     checks.push(
@@ -474,6 +577,130 @@ export function analyzeAutomationSignals(input: {
         headlessDetails,
       ),
     );
+  }
+
+  // Firefox mozInnerScreenX/Y invariants & leak check
+  if (claimedBrowser === "chrome" && headlessEnv.mozInnerScreen) {
+    checks.push(
+      makeCheck(
+        "firefox_moz_screen_leak",
+        "automation_cdp",
+        "problem",
+        "Витік Firefox mozInnerScreenX/Y під User-Agent Chrome",
+        "Знайдено Gecko-специфічні властивості window.mozInnerScreenX/Y при заявленому Chrome.",
+        [
+          {
+            label: "mozInnerScreen",
+            value: `${headlessEnv.mozInnerScreen.innerScreenX}, ${headlessEnv.mozInnerScreen.innerScreenY}`,
+          },
+        ],
+      ),
+    );
+  } else if (
+    claimedBrowser === "firefox" &&
+    headlessEnv.mozInnerScreen &&
+    !headlessEnv.mozInnerScreen.documentHidden
+  ) {
+    const m = headlessEnv.mozInnerScreen;
+    const dx = m.innerScreenX - m.screenX;
+    const dy = m.innerScreenY - m.screenY;
+    const chromeW = m.outerWidth - m.innerWidth;
+    const chromeH = m.outerHeight - m.innerHeight;
+    if (dy < -12 || dy > chromeH + 32 || dx < -12 || dx > chromeW + 32) {
+      checks.push(
+        makeCheck(
+          "firefox_moz_screen_anomaly",
+          "automation_cdp",
+          "problem",
+          "Аномальна геометрія Firefox mozInnerScreenX/Y відносно screenX/Y",
+          `Зсув внутрішньої області (${dx}, ${dy}) не відповідає рамці вікна (${chromeW}×${chromeH}) — типовий слід підміни Screen або Playwright/Camoufox.`,
+          [
+            { label: "screen / mozInnerScreen", value: `(${m.screenX}, ${m.screenY}) → (${m.innerScreenX}, ${m.innerScreenY})` },
+            { label: "dx / dy", value: `${dx} / ${dy}` },
+            { label: "outer - inner", value: `${chromeW} × ${chromeH}` },
+          ],
+        ),
+      );
+    }
+  }
+
+  // Strict 5-standard PDF plugins & mimeTypes validation
+  const STANDARD_PDF_PLUGINS = new Set([
+    "PDF Viewer",
+    "Chrome PDF Viewer",
+    "Chromium PDF Viewer",
+    "Microsoft Edge PDF Viewer",
+    "WebKit built-in PDF",
+  ]);
+  if (headlessEnv.pluginNames && headlessEnv.pluginNames.length > 0) {
+    const legacyFake = headlessEnv.pluginNames.filter((n) =>
+      /shockwave|flash|native client|widevine|silverlight/i.test(n),
+    );
+    const hasNonStd = headlessEnv.pluginNames.some((n) => !STANDARD_PDF_PLUGINS.has(n));
+    const mimeZero = headlessEnv.pluginsCount > 0 && headlessEnv.mimeTypesCount === 0;
+    if (legacyFake.length > 0 || mimeZero) {
+      checks.push(
+        makeCheck(
+          "plugins_nonstandard_list",
+          "automation_cdp",
+          "problem",
+          legacyFake.length > 0
+            ? "Застарілі або фейкові плагіни в navigator.plugins"
+            : "Непорожній navigator.plugins при 0 mimeTypes",
+          legacyFake.length > 0
+            ? `Виявлено неіснуючі в сучасних Chrome/Firefox плагіни: ${legacyFake.join(", ")}.`
+            : `plugins.length=${headlessEnv.pluginsCount}, але mimeTypes.length=0 — зламаний спуфінг плагінів.`,
+          [
+            { label: "plugins", value: headlessEnv.pluginNames.join(", ") },
+            { label: "mimeTypes", value: String(headlessEnv.mimeTypesCount ?? "—") },
+          ],
+        ),
+      );
+    } else if (
+      (claimedBrowser === "chrome" || claimedBrowser === "firefox") &&
+      !isMobile &&
+      headlessEnv.pdfViewerEnabled === true &&
+      (hasNonStd ||
+        headlessEnv.pluginNames.length !== 5 ||
+        (headlessEnv.mimeTypesCount !== undefined && headlessEnv.mimeTypesCount !== 2))
+    ) {
+      checks.push(
+        makeCheck(
+          "plugins_nonstandard_list",
+          "automation_cdp",
+          "inaccuracy",
+          "Нестандартний список PDF-плагінів або mimeTypes",
+          `Очікуються 5 стандартних PDF-плагінів і 2 mimeTypes; отримано ${headlessEnv.pluginNames.length} плагінів і ${headlessEnv.mimeTypesCount ?? "?"} mimeTypes.`,
+          [
+            { label: "plugins", value: headlessEnv.pluginNames.join(", ") },
+            { label: "mimeTypes", value: (headlessEnv.mimeTypeNames ?? []).join(", ") || String(headlessEnv.mimeTypesCount ?? "—") },
+          ],
+        ),
+      );
+    }
+  }
+
+  // requestAnimationFrame VSync cadence probe
+  if (headlessEnv.rafCadence?.supported && !headlessEnv.rafCadence.skippedHidden) {
+    const raf = headlessEnv.rafCadence;
+    if (
+      (raf.framesCount >= 8 && ((raf.meanDtMs ?? 99) < 2.0 || raf.subMsCount >= 4)) ||
+      raf.framesCount < 3
+    ) {
+      checks.push(
+        makeCheck(
+          "raf_vsync_anomaly",
+          "automation_cdp",
+          "inaccuracy",
+          "Аномальний таймінг requestAnimationFrame (відсутній VSync / заморожений композитор)",
+          `frames=${raf.framesCount}, meanDt=${raf.meanDtMs ?? "?"} мс, subMs=${raf.subMsCount}. У headless/Xvfb без VSync кадри йдуть або миттєво, або не рендеряться.`,
+          [
+            { label: "Frames / subMs", value: `${raf.framesCount} / ${raf.subMsCount}` },
+            { label: "mean / std / min..max (ms)", value: `${raf.meanDtMs ?? "?"} / ${raf.stdDtMs ?? "?"} / ${raf.minDtMs ?? "?"}..${raf.maxDtMs ?? "?"}` },
+          ],
+        ),
+      );
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -590,6 +817,44 @@ export function analyzeAutomationSignals(input: {
     );
   }
 
+  if (permissions.invalidPermAccepted) {
+    checks.push(
+      makeCheck(
+        "permissions_mock_detected",
+        "automation_cdp",
+        "problem",
+        "navigator.permissions.query() приймає неіснуючі імена дозволів (мок/перехоплення)",
+        "Запит неіснуючого дозволу 'invalid-probe-perm-xyz' повернув стан замість TypeError — явний слід підміни navigator.permissions.query.",
+        permDetails,
+      ),
+    );
+  } else if (permissions.matrix && (claimedBrowser === "chrome" || claimedBrowser === "firefox")) {
+    const m = permissions.matrix;
+    const clipRead = m["clipboard-read"];
+    const clipWrite = m["clipboard-write"];
+    const matrixMismatch =
+      (claimedBrowser === "chrome" &&
+        (clipRead === "type_error" || clipWrite === "type_error")) ||
+      (claimedBrowser === "firefox" &&
+        Boolean(clipRead && clipRead !== "type_error" && clipRead !== "error") &&
+        Boolean(clipWrite && clipWrite !== "type_error" && clipWrite !== "error"));
+    if (matrixMismatch) {
+      checks.push(
+        makeCheck(
+          "permissions_browser_matrix_mismatch",
+          "automation_cdp",
+          "inaccuracy",
+          `Матриця navigator.permissions.query() суперечить ${claimedBrowser}`,
+          `Стани clipboard-read=${clipRead ?? "—"} / clipboard-write=${clipWrite ?? "—"} не відповідають поведінці нативного ${claimedBrowser}.`,
+          [
+            ...permDetails,
+            { label: "clipboard-read / write", value: `${clipRead ?? "—"} / ${clipWrite ?? "—"}` },
+          ],
+        ),
+      );
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // 7. Event Trust (event.isTrusted) & Input.cordinatesLeak
   // ---------------------------------------------------------------------------
@@ -690,6 +955,14 @@ export function analyzeAutomationSignals(input: {
           ? `${keyboard.intervalsCount} (mean=${keyboard.meanIntervalMs} мс, std=${keyboard.stdIntervalMs} мс)`
           : "не зафіксовано",
     },
+    ...(mouse.pointerDownCount || mouse.coalescedMovesTotal
+      ? [
+          {
+            label: "Pointer (pressure=0 / coalesced / drift)",
+            value: `p0=${mouse.pointerDownZeroPressureCount ?? 0}/${mouse.pointerDownCount ?? 0} | coal(multi=${mouse.coalescedMultiCount ?? 0}, zero=${mouse.coalescedZeroCount ?? 0}, max=${mouse.maxCoalescedLen ?? 0}) | drift=${mouse.maxEventTimeDriftMs ?? "—"} мс`,
+          },
+        ]
+      : []),
     {
       label: "Час взаємодії",
       value: `${(behavior.elapsedMs / 1000).toFixed(1)} с`,
@@ -704,9 +977,17 @@ export function analyzeAutomationSignals(input: {
   }
 
   const roboticKeys =
-    keyboard.intervalsCount >= 5 &&
-    ((keyboard.stdIntervalMs !== null && keyboard.stdIntervalMs < 2) ||
-      (keyboard.meanIntervalMs !== null && keyboard.meanIntervalMs < 15));
+    (keyboard.intervalsCount >= 5 &&
+      ((keyboard.stdIntervalMs !== null && keyboard.stdIntervalMs < 2) ||
+        (keyboard.meanIntervalMs !== null && keyboard.meanIntervalMs < 15))) ||
+    ((keyboard.dwellCount ?? 0) >= 5 &&
+      ((keyboard.meanDwellMs !== null && keyboard.meanDwellMs !== undefined && keyboard.meanDwellMs < 5) ||
+        (keyboard.stdDwellMs !== null && keyboard.stdDwellMs !== undefined && keyboard.stdDwellMs < 1.5)));
+
+  const zeroMovementBot =
+    (mouse.movementTotalCount ?? 0) >= 10 &&
+    mouse.movementZeroCount === mouse.movementTotalCount &&
+    mouse.totalDistancePx > 30;
 
   const roboticMouseLinear =
     mouse.pointsCount >= 10 &&
@@ -718,6 +999,43 @@ export function analyzeAutomationSignals(input: {
   const roboticMouseDt =
     mouse.pointsCount >= 15 && mouse.dtStdMs !== null && mouse.dtStdMs < 0.5;
 
+  const syntheticPointerReasons: string[] = [];
+  if (
+    !isTouchInteraction &&
+    (mouse.pointerDownCount ?? 0) >= 1 &&
+    (mouse.pointerDownZeroPressureCount ?? 0) === mouse.pointerDownCount
+  ) {
+    syntheticPointerReasons.push(
+      `mouse pointerdown із pressure === 0 (${mouse.pointerDownZeroPressureCount}/${mouse.pointerDownCount})`,
+    );
+  }
+  if ((mouse.coalescedZeroCount ?? 0) > 0) {
+    syntheticPointerReasons.push(
+      `порожній getCoalescedEvents() (${mouse.coalescedZeroCount} подій)`,
+    );
+  }
+  if (
+    typeof mouse.maxEventTimeDriftMs === "number" &&
+    mouse.maxEventTimeDriftMs > 5000
+  ) {
+    syntheticPointerReasons.push(
+      `розсинхрон event.timeStamp із performance.now() (${mouse.maxEventTimeDriftMs} мс)`,
+    );
+  }
+
+  if (syntheticPointerReasons.length > 0) {
+    checks.push(
+      makeCheck(
+        "behavior_pointer_synthetic",
+        "behavior_biometrics",
+        "problem",
+        "Синтетичні апаратні параметри PointerEvent",
+        `Апаратний шар PointerEvent видає програмне керування: ${syntheticPointerReasons.join("; ")}.`,
+        bioDetails,
+      ),
+    );
+  }
+
   if (roboticKeys) {
     checks.push(
       makeCheck(
@@ -726,6 +1044,17 @@ export function analyzeAutomationSignals(input: {
         "problem",
         "Роботизовані інтервали натискань клавіш",
         `Інтервали натискань занадто рівномірні або швидкі (mean=${keyboard.meanIntervalMs} мс, std=${keyboard.stdIntervalMs} мс), що характерно для автоматичного вводу.`,
+        bioDetails,
+      ),
+    );
+  } else if (zeroMovementBot) {
+    checks.push(
+      makeCheck(
+        "behavior_zero_movement",
+        "behavior_biometrics",
+        "problem",
+        "Події миші з нульовим movementX/movementY (CDP dispatchMouseEvent)",
+        `Зафіксовано ${mouse.movementTotalCount} рухів миші на ${mouse.totalDistancePx} px, але в усіх movementX === 0 та movementY === 0 — типова ознака синтетичного руху через CDP.`,
         bioDetails,
       ),
     );
@@ -785,6 +1114,19 @@ export function analyzeAutomationSignals(input: {
         "Траєкторія миші та інтервали взаємодії природні",
         `Зафіксовано ${mouse.pointsCount} точок руху, мікрорухи (${mouse.microMoveCount}), зміни прискорення (${mouse.accelSignChanges}) і природну варіативність швидкості (CV=${mouse.speedCv}).`,
         bioDetails,
+      ),
+    );
+  }
+
+  if (behavior.clickDocumentHasFocus === false && behavior.clickIsTrusted !== null) {
+    checks.push(
+      makeCheck(
+        "behavior_unfocused_click",
+        "behavior_biometrics",
+        "inaccuracy",
+        "Клік у документі без фокусу вікна (document.hasFocus() === false)",
+        "Взаємодія відбулася при неактивному фокусі документа — буває в автоматизованих фонових вікнах.",
+        trustDetails,
       ),
     );
   }

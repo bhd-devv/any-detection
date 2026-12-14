@@ -67,6 +67,14 @@ const ARTIFACT_PATTERNS: RegExp[] = [
   /^__webdriverFunc$/,
 ];
 
+const FIREFOX_ARTIFACT_PATTERNS: RegExp[] = [
+  /^__marionette/i,
+  /^marionette$/i,
+  /^__fxdriver/i,
+  /^__juggler/i,
+  /^_juggler/i,
+];
+
 function checkWebdriverWritable(): boolean | null {
   if (typeof navigator === "undefined") return null;
   const nav = navigator as unknown as Record<string, unknown>;
@@ -124,12 +132,16 @@ function collectWebDriverArtifacts(): WebDriverProbeData {
   const webdriverWritable = checkWebdriverWritable();
 
   const artifacts = new Set<string>();
+  const firefoxAutomationArtifacts = new Set<string>();
   const scanProps = (obj: unknown, prefix: string) => {
     if (!obj || (typeof obj !== "object" && typeof obj !== "function")) return;
     try {
       for (const prop of Object.getOwnPropertyNames(obj)) {
         if (ARTIFACT_PATTERNS.some((rx) => rx.test(prop))) {
           artifacts.add(`${prefix}.${prop}`);
+        }
+        if (FIREFOX_ARTIFACT_PATTERNS.some((rx) => rx.test(prop))) {
+          firefoxAutomationArtifacts.add(`${prefix}.${prop}`);
         }
       }
     } catch {
@@ -221,6 +233,36 @@ function collectWebDriverArtifacts(): WebDriverProbeData {
     }
   }
 
+  let protoWebdriverDescValid: boolean | null = null;
+  const protoWebdriverIssues: string[] = [];
+  if (typeof Navigator !== "undefined" && Navigator.prototype) {
+    try {
+      const desc = Object.getOwnPropertyDescriptor(Navigator.prototype, "webdriver");
+      if (!desc) {
+        protoWebdriverIssues.push("дескриптор Navigator.prototype.webdriver видалений");
+      } else if ("value" in desc) {
+        protoWebdriverIssues.push("Navigator.prototype.webdriver визначений як value замість getter");
+      } else if (typeof desc.get !== "function") {
+        protoWebdriverIssues.push("Navigator.prototype.webdriver не має getter-функції");
+      } else {
+        if (desc.configurable !== true) {
+          protoWebdriverIssues.push("Navigator.prototype.webdriver не configurable");
+        }
+        try {
+          const fnStr = Function.prototype.toString.call(desc.get);
+          if (!/\{\s*\[native code\]\s*\}\s*$/.test(fnStr)) {
+            protoWebdriverIssues.push("getter Navigator.prototype.webdriver не нативний");
+          }
+        } catch {
+          protoWebdriverIssues.push("не вдалося серіалізувати getter Navigator.prototype.webdriver");
+        }
+      }
+      protoWebdriverDescValid = protoWebdriverIssues.length === 0;
+    } catch {
+      protoWebdriverDescValid = null;
+    }
+  }
+
   return {
     webdriver,
     webdriverTypeof,
@@ -232,7 +274,10 @@ function collectWebDriverArtifacts(): WebDriverProbeData {
     exposeFunctionLeaks: Array.from(new Set(exposeFunctionLeaks)),
     cdpBindingGlobals: Array.from(new Set(cdpBindingGlobals)),
     artifacts: Array.from(artifacts),
+    firefoxAutomationArtifacts: Array.from(firefoxAutomationArtifacts),
     documentAttributes,
+    protoWebdriverDescValid,
+    protoWebdriverIssues,
   };
 }
 
@@ -295,6 +340,74 @@ function collectDocumentInterception(): DocumentInterceptionData {
       transferSize: null,
       deliveryType: null,
       workerStart: null,
+    };
+  }
+}
+
+function collectNavigationTimingCoherence(): CdpProbeData["navTiming"] {
+  if (
+    typeof performance === "undefined" ||
+    typeof performance.getEntriesByType !== "function"
+  ) {
+    return {
+      supported: false,
+      fetchStart: null,
+      responseEnd: null,
+      transferSize: null,
+      duration: null,
+      anomalous: false,
+    };
+  }
+  try {
+    const entry = performance.getEntriesByType("navigation")[0] as
+      | PerformanceNavigationTiming
+      | undefined;
+    if (!entry) {
+      return {
+        supported: false,
+        fetchStart: null,
+        responseEnd: null,
+        transferSize: null,
+        duration: null,
+        anomalous: false,
+      };
+    }
+    const fetchStart = Number.isFinite(entry.fetchStart)
+      ? Number(entry.fetchStart.toFixed(2))
+      : null;
+    const responseEnd = Number.isFinite(entry.responseEnd)
+      ? Number(entry.responseEnd.toFixed(2))
+      : null;
+    const transferSize =
+      typeof entry.transferSize === "number" ? entry.transferSize : null;
+    const duration = Number.isFinite(entry.duration)
+      ? Number(entry.duration.toFixed(2))
+      : null;
+    const anomalous = Boolean(
+      (fetchStart !== null &&
+        responseEnd !== null &&
+        ((transferSize !== null &&
+          transferSize > 0 &&
+          responseEnd <= fetchStart) ||
+          responseEnd < fetchStart - 1)) ||
+        (duration !== null && duration < 0),
+    );
+    return {
+      supported: true,
+      fetchStart,
+      responseEnd,
+      transferSize,
+      duration,
+      anomalous,
+    };
+  } catch {
+    return {
+      supported: false,
+      fetchStart: null,
+      responseEnd: null,
+      transferSize: null,
+      duration: null,
+      anomalous: false,
     };
   }
 }
@@ -446,15 +559,35 @@ function collectCdpProbe(): CdpProbeData {
     // ignore
   }
 
+  // 4. DOM Element id getter trap (CDP Runtime.enable DOM preview)
+  let domElementIdGetterTriggered = false;
+  if (typeof document !== "undefined" && typeof document.createElement === "function") {
+    try {
+      const trapDiv = document.createElement("div");
+      Object.defineProperty(trapDiv, "id", {
+        configurable: true,
+        get() {
+          domElementIdGetterTriggered = true;
+          return "";
+        },
+      });
+      console.debug(trapDiv);
+    } catch {
+      // ignore
+    }
+  }
+
   const extraNameLookupsDetected = isChromium && errorNameGetterCount > 1;
   const runtimeEnableDetected =
     errorStackGetterTriggered ||
     prepareStackTraceTriggered ||
-    extraNameLookupsDetected;
+    extraNameLookupsDetected ||
+    (isChromium && domElementIdGetterTriggered);
 
   const stackScan = inspectStackForLeaks(new Error("source_url_probe").stack);
   const documentInterception = collectDocumentInterception();
   const ipcFlooding = collectIpcFloodingProtection();
+  const navTiming = collectNavigationTimingCoherence();
 
   return {
     runtimeEnableDetected,
@@ -463,10 +596,12 @@ function collectCdpProbe(): CdpProbeData {
     prepareStackTraceSkipped,
     errorNameGetterCount,
     extraNameLookupsDetected,
+    domElementIdGetterTriggered,
     sourceUrlLeaks: stackScan.automationFrames,
     bareSourceUrlFiles: stackScan.bareFiles,
     documentInterception,
     ipcFlooding,
+    navTiming,
   };
 }
 
@@ -526,11 +661,18 @@ async function collectHeadlessEnvProbe(): Promise<HeadlessEnvProbeData> {
   let isValidPluginArray = false;
   let pluginOverflowValid: boolean | null = null;
   let pluginSelfRefValid: boolean | null = null;
+  let pluginNames: string[] = [];
+  let mimeTypesCount = 0;
+  let mimeTypeNames: string[] = [];
 
   try {
     const plugins = navigator.plugins;
     if (plugins) {
       pluginsCount = plugins.length;
+      pluginNames = Array.from(plugins)
+        .map((p) => String(p?.name ?? ""))
+        .filter(Boolean)
+        .slice(0, 32);
       const str =
         typeof plugins.toString === "function"
           ? plugins.toString()
@@ -555,6 +697,13 @@ async function collectHeadlessEnvProbe(): Promise<HeadlessEnvProbeData> {
           pluginSelfRefValid = false;
         }
       }
+    }
+    if (navigator.mimeTypes) {
+      mimeTypesCount = navigator.mimeTypes.length;
+      mimeTypeNames = Array.from(navigator.mimeTypes)
+        .map((m) => String(m?.type ?? ""))
+        .filter(Boolean)
+        .slice(0, 32);
     }
   } catch {
     isValidPluginArray = false;
@@ -615,6 +764,55 @@ async function collectHeadlessEnvProbe(): Promise<HeadlessEnvProbeData> {
       ? window.matchMedia("(forced-colors: active)").matches
       : false;
 
+  let windowChromeShape: HeadlessEnvProbeData["windowChromeShape"];
+  try {
+    const wc =
+      typeof window !== "undefined"
+        ? ((window as unknown as Record<string, unknown>).chrome as Record<string, unknown> | undefined)
+        : undefined;
+    if (wc && typeof wc === "object") {
+      let csiNative: boolean | null = null;
+      if (typeof wc.csi === "function") {
+        try {
+          csiNative = /\{\s*\[native code\]\s*\}\s*$/.test(
+            Function.prototype.toString.call(wc.csi),
+          );
+        } catch {
+          csiNative = false;
+        }
+      }
+      const runtimeObj =
+        wc.runtime && typeof wc.runtime === "object"
+          ? (wc.runtime as Record<string, unknown>)
+          : undefined;
+      windowChromeShape = {
+        present: true,
+        ownKeysCount: Object.getOwnPropertyNames(wc).length,
+        hasApp: "app" in wc,
+        hasCsi: typeof wc.csi === "function",
+        hasLoadTimes: typeof wc.loadTimes === "function",
+        hasRuntime: "runtime" in wc,
+        csiNative,
+        hasRuntimeOnMessage: typeof runtimeObj?.onMessage !== "undefined",
+        hasRuntimeConnect: typeof runtimeObj?.connect === "function",
+      };
+    } else {
+      windowChromeShape = {
+        present: false,
+        ownKeysCount: 0,
+        hasApp: false,
+        hasCsi: false,
+        hasLoadTimes: false,
+        hasRuntime: false,
+        csiNative: null,
+        hasRuntimeOnMessage: false,
+        hasRuntimeConnect: false,
+      };
+    }
+  } catch {
+    windowChromeShape = undefined;
+  }
+
   return {
     isChromium,
     chromiumMajor,
@@ -626,6 +824,26 @@ async function collectHeadlessEnvProbe(): Promise<HeadlessEnvProbeData> {
     pluginOverflowValid,
     pluginSelfRefValid,
     pdfViewerEnabled,
+    pluginNames,
+    mimeTypesCount,
+    mimeTypeNames,
+    mozInnerScreen:
+      typeof window !== "undefined" &&
+      typeof (window as unknown as { mozInnerScreenX?: unknown }).mozInnerScreenX === "number" &&
+      typeof (window as unknown as { mozInnerScreenY?: unknown }).mozInnerScreenY === "number"
+        ? {
+            innerScreenX: (window as unknown as { mozInnerScreenX: number }).mozInnerScreenX,
+            innerScreenY: (window as unknown as { mozInnerScreenY: number }).mozInnerScreenY,
+            screenX: window.screenX ?? 0,
+            screenY: window.screenY ?? 0,
+            outerWidth: window.outerWidth ?? 0,
+            outerHeight: window.outerHeight ?? 0,
+            innerWidth: window.innerWidth ?? 0,
+            innerHeight: window.innerHeight ?? 0,
+            documentHidden: document.visibilityState === "hidden",
+          }
+        : null,
+    rafCadence: await collectRafCadenceProbe(),
     anyPointerValues: Array.from(anyPointerValues),
     viewportWidth,
     viewportHeight,
@@ -641,7 +859,116 @@ async function collectHeadlessEnvProbe(): Promise<HeadlessEnvProbeData> {
       typeof uaData?.mobile === "boolean" ? uaData.mobile : null,
     userAgentDataBrands: baseBrands,
     userAgentDataFullBrands: fullBrands,
+    windowChromeShape,
   };
+}
+
+async function collectRafCadenceProbe(): Promise<NonNullable<HeadlessEnvProbeData["rafCadence"]>> {
+  if (
+    typeof window === "undefined" ||
+    typeof document === "undefined" ||
+    typeof window.requestAnimationFrame !== "function"
+  ) {
+    return {
+      supported: false,
+      skippedHidden: false,
+      framesCount: 0,
+      meanDtMs: null,
+      stdDtMs: null,
+      minDtMs: null,
+      maxDtMs: null,
+      subMsCount: 0,
+    };
+  }
+  if (document.visibilityState !== "visible") {
+    return {
+      supported: true,
+      skippedHidden: true,
+      framesCount: 0,
+      meanDtMs: null,
+      stdDtMs: null,
+      minDtMs: null,
+      maxDtMs: null,
+      subMsCount: 0,
+    };
+  }
+
+  return await new Promise((resolve) => {
+    const timestamps: number[] = [];
+    let hiddenAbort = false;
+    let rafId = 0;
+    const finish = () => {
+      clearTimeout(timer);
+      if (rafId) {
+        try {
+          window.cancelAnimationFrame(rafId);
+        } catch {
+          // ignore
+        }
+      }
+      if (hiddenAbort) {
+        resolve({
+          supported: true,
+          skippedHidden: true,
+          framesCount: timestamps.length,
+          meanDtMs: null,
+          stdDtMs: null,
+          minDtMs: null,
+          maxDtMs: null,
+          subMsCount: 0,
+        });
+        return;
+      }
+      const dts: number[] = [];
+      let subMsCount = 0;
+      for (let i = 1; i < timestamps.length; i += 1) {
+        const dt = (timestamps[i] ?? 0) - (timestamps[i - 1] ?? 0);
+        dts.push(dt);
+        if (dt < 1.0) subMsCount += 1;
+      }
+      if (dts.length === 0) {
+        resolve({
+          supported: true,
+          skippedHidden: false,
+          framesCount: timestamps.length,
+          meanDtMs: null,
+          stdDtMs: null,
+          minDtMs: null,
+          maxDtMs: null,
+          subMsCount: 0,
+        });
+        return;
+      }
+      const mean = dts.reduce((a, b) => a + b, 0) / dts.length;
+      const variance = dts.reduce((acc, x) => acc + (x - mean) ** 2, 0) / dts.length;
+      resolve({
+        supported: true,
+        skippedHidden: false,
+        framesCount: timestamps.length,
+        meanDtMs: Number(mean.toFixed(2)),
+        stdDtMs: Number(Math.sqrt(variance).toFixed(2)),
+        minDtMs: Number(Math.min(...dts).toFixed(2)),
+        maxDtMs: Number(Math.max(...dts).toFixed(2)),
+        subMsCount,
+      });
+    };
+
+    const timer = setTimeout(finish, 1200);
+    const step = (ts: number) => {
+      if (document.visibilityState !== "visible") {
+        hiddenAbort = true;
+        finish();
+        return;
+      }
+      timestamps.push(ts);
+      if (timestamps.length >= 14) {
+        finish();
+        return;
+      }
+      rafId = window.requestAnimationFrame(step);
+    };
+    rafId = window.requestAnimationFrame(step);
+  });
 }
 
 async function collectPermissionsProbe(): Promise<PermissionsProbeData> {
@@ -661,33 +988,59 @@ async function collectPermissionsProbe(): Promise<PermissionsProbeData> {
     };
   }
 
-  try {
-    const status = await Promise.race([
-      navigator.permissions.query({
-        name: "notifications" as PermissionName,
-      }),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
-    ]);
+  const probeNames = [
+    "notifications",
+    "geolocation",
+    "camera",
+    "microphone",
+    "midi",
+    "clipboard-read",
+    "clipboard-write",
+    "persistent-storage",
+    "screen-wake-lock",
+    "invalid-probe-perm-xyz",
+  ] as const;
 
-    if (!status) {
-      return {
-        notificationPermission,
-        permissionsQueryState: "error",
-        error: "permissions.query timeout",
-      };
-    }
+  const matrix: NonNullable<PermissionsProbeData["matrix"]> = {};
+  await Promise.all(
+    probeNames.map(async (name) => {
+      try {
+        const status = await Promise.race([
+          navigator.permissions.query({ name: name as PermissionName }),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+        ]);
+        if (!status) {
+          matrix[name] = "error";
+        } else {
+          matrix[name] = status.state;
+        }
+      } catch (err) {
+        matrix[name] = err instanceof TypeError ? "type_error" : "error";
+      }
+    }),
+  );
 
-    return {
-      notificationPermission,
-      permissionsQueryState: status.state,
-    };
-  } catch (error) {
+  const notif = matrix.notifications;
+  const invalidState = matrix["invalid-probe-perm-xyz"];
+  const invalidPermAccepted =
+    invalidState === "granted" || invalidState === "prompt" || invalidState === "denied";
+
+  if (!notif || notif === "error") {
     return {
       notificationPermission,
       permissionsQueryState: "error",
-      error: error instanceof Error ? error.message : "permissions.query error",
+      matrix,
+      invalidPermAccepted,
+      error: "permissions.query timeout/error",
     };
   }
+
+  return {
+    notificationPermission,
+    permissionsQueryState: notif === "type_error" ? "error" : notif,
+    matrix,
+    invalidPermAccepted,
+  };
 }
 
 export async function runAutomationProbes(

@@ -23,6 +23,11 @@ func extractTCPFingerprint(
 		fp.JA4T = rec.JA4T
 		fp.OS = rec.InferredOS
 		fp.P0f = rec.Summary
+		fp.DFKnown = rec.IPVersion == 4
+		fp.DF = rec.DF
+		fp.HasECN = rec.HasECN
+		fp.HasTimestamp = rec.HasTimestamp
+		fp.TSVal = rec.TSVal
 		fp.Source = "syn_exact"
 		if rec.MSS > 0 {
 			overhead := 40

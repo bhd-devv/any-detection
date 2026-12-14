@@ -9,11 +9,17 @@ import {
 import { parsePlatformHint, parseUserAgentSummary } from "@/modules/network/normalize";
 import { buildScore } from "@/modules/network/scoring";
 import {
-  BROWSER_JA4_CIPHER_HASH,
-  H2_REFERENCES,
+  checkHttpHeaderOrderConsistency,
+  checkNavAcceptConsistency,
   classifyH2Settings,
+  classifyQuicStack,
   classifyTcpOptions,
+  classifyTlsKeyShareGroups,
   classifyTlsStack,
+  getPrimaryH2Reference,
+  isKnownBrowserCipherHash,
+  isLegacyChromeAlps,
+  isTcpWScalePlausible,
   tcpFamilyOfClaimedOs,
 } from "@/modules/network/references";
 import type {
@@ -108,6 +114,37 @@ function makeCheck(
   };
 }
 
+const KNOWN_DATESTRING_TZ_OFFSETS: Array<{ pattern: RegExp; offsets: number[] }> = [
+  { pattern: /\b(Eastern European|FLE|GTB|E\. Europe|Israel|Jerusalem|Athens|Bucharest|Helsinki|Kyiv|Sofia|Tallinn|Riga|Vilnius)\b/i, offsets: [120, 180] },
+  { pattern: /\b(Central European|W\. Europe|Romance|Central Europe)\b/i, offsets: [60, 120] },
+  { pattern: /\b(Western European|Greenwich Mean Time|British Summer Time|GMT Standard Time)\b/i, offsets: [0, 60] },
+  { pattern: /\b(Moscow|Russian Standard Time|Turkey)\b/i, offsets: [180] },
+  { pattern: /\b(Eastern (?:Standard|Daylight) Time)\b/i, offsets: [-300, -240] },
+  { pattern: /\b(Central (?:Standard|Daylight) Time)\b/i, offsets: [-360, -300] },
+  { pattern: /\b(Mountain (?:Standard|Daylight) Time)\b/i, offsets: [-420, -360] },
+  { pattern: /\b(Pacific (?:Standard|Daylight) Time)\b/i, offsets: [-480, -420] },
+  { pattern: /\b(Japan|Tokyo) Standard Time\b/i, offsets: [540] },
+  { pattern: /\b(China Standard Time)\b/i, offsets: [480] },
+  { pattern: /\b(Korea|Korean Standard Time)\b/i, offsets: [540] },
+  { pattern: /\b(India Standard Time)\b/i, offsets: [330] },
+  { pattern: /\b(Australian Eastern)\b/i, offsets: [600, 660] },
+  { pattern: /\b(Brasilia)\b/i, offsets: [-180, -120] },
+];
+
+function isDateStringTzContradictory(
+  dateStringTz: string,
+  expectedOffsetMinutes: number | null,
+): boolean {
+  if (!dateStringTz || expectedOffsetMinutes === null) return false;
+  if (/^(GMT|UTC)[+-]?\d*$/i.test(dateStringTz.trim())) return false;
+  for (const entry of KNOWN_DATESTRING_TZ_OFFSETS) {
+    if (entry.pattern.test(dateStringTz)) {
+      return !entry.offsets.includes(expectedOffsetMinutes);
+    }
+  }
+  return false;
+}
+
 function canonicalizeTimeZone(tz: string): string {
   const trimmed = tz.trim();
   const alias = TIMEZONE_ALIASES[trimmed.toLowerCase()];
@@ -169,6 +206,7 @@ export interface AnalyzeNetworkInput {
   httpIp: string | null;
   httpUserAgent: string;
   httpSecChUaPlatform: string | null;
+  httpHeaders?: Headers;
   clientContext: ClientContext;
   tlsH2Tcp: NormalizedTlsH2Tcp;
   ipIntel: IpIntelResult;
@@ -189,6 +227,7 @@ export function analyzeNetworkSignals(
     httpIp,
     httpUserAgent,
     httpSecChUaPlatform,
+    httpHeaders,
     clientContext,
     tlsH2Tcp,
     ipIntel,
@@ -228,6 +267,42 @@ export function analyzeNetworkSignals(
       label: "GREASE",
       value: tls.hasGrease === null ? "невідомо" : tls.hasGrease ? "так" : "ні",
     },
+    ...(tls.hasPqKeyExchange !== undefined && tls.hasPqKeyExchange !== null
+      ? [{ label: "PQ KeyShare (ML-KEM)", value: tls.hasPqKeyExchange ? "так" : "ні" }]
+      : []),
+    ...(tls.keyShareGroups && tls.keyShareGroups.length > 0
+      ? [
+          {
+            label: "KeyShare Groups / Len",
+            value: `[${tls.keyShareGroups.join(", ")}] (${tls.keyShareLen ?? "?"} B, PQ=${String(tls.hasPqKeyShare ?? "—")}, pad=${String(tls.hasPadding ?? "—")})`,
+          },
+        ]
+      : []),
+    ...(tls.certCompression && tls.certCompression.length > 0
+      ? [{ label: "Cert Compression", value: tls.certCompression.join(", ") }]
+      : []),
+    ...(tls.hasEch !== undefined && tls.hasEch !== null
+      ? [{ label: "ECH (0xfe0d)", value: tls.hasEch ? "так" : "ні" }]
+      : []),
+    ...(tls.extOrderChanged !== undefined && tls.extOrderChanged !== null
+      ? [
+          {
+            label: "TLS Ext Order",
+            value: `conn=${tls.connCount ?? "?"} (changed=${tls.extOrderChanged})`,
+          },
+        ]
+      : []),
+    ...(tls.sessionIdLen !== undefined && tls.sessionIdLen !== null
+      ? [
+          {
+            label: "TLS Resumption / 0-RTT",
+            value: `sidLen=${tls.sessionIdLen} ticket=${tls.hasSessionTicket ?? "?"} psk=${tls.hasPsk ?? "?"} 0rtt=${tls.hasEarlyData ?? "?"} modes=${tls.pskModes ?? "—"} resumed=${tls.didResume ?? "?"}`,
+          },
+        ]
+      : []),
+    ...(tls.handshakeRttMs !== undefined && tls.handshakeRttMs !== null
+      ? [{ label: "TLS Handshake RTT", value: `${tls.handshakeRttMs} мс` }]
+      : []),
     { label: "Джерело", value: tlsH2Tcp.probeSource },
   ];
 
@@ -354,10 +429,10 @@ export function analyzeNetworkSignals(
   }
 
   // Еталон TLS-стеку: маркери BoringSSL (Chrome) / NSS (Firefox) у JA4_r і
-  // спільний для обох браузерний набір шифрів (JA4_b).
+  // браузерний набір шифрів (JA4_b) + постквантовий key_share (ML-KEM).
   if (tlsH2Tcp.probeSource !== "unavailable" && isKnownBrowser) {
     const claimed = uaSummary.browser as "chrome" | "firefox";
-    const stack = classifyTlsStack(tls.ja4Raw, tls.hasGrease);
+    const stack = classifyTlsStack(tls.ja4Raw, tls.hasGrease, tls.certCompression);
     const cipherHash = tls.ja4?.split("_")[1] ?? null;
     const stackDetails: NetworkCheckDetail[] = [
       ...tlsDetails,
@@ -397,14 +472,14 @@ export function analyzeNetworkSignals(
           stackDetails,
         ),
       );
-    } else if (cipherHash && cipherHash !== BROWSER_JA4_CIPHER_HASH) {
+    } else if (cipherHash && !isKnownBrowserCipherHash(claimed, cipherHash)) {
       checks.push(
         makeCheck(
           "tls_cipher_set_unusual",
           "tls",
           "inaccuracy",
           "Набір шифрів відрізняється від еталонного",
-          `JA4_b = ${cipherHash}, для актуальних Chrome і Firefox — ${BROWSER_JA4_CIPHER_HASH}. Можлива корпоративна політика шифрів або інша TLS-бібліотека з браузерними розширеннями.`,
+          `JA4_b = ${cipherHash}, не відповідає еталонам ${claimed}. Можлива корпоративна політика шифрів або інша TLS-бібліотека з браузерними розширеннями.`,
           stackDetails,
         ),
       );
@@ -417,6 +492,156 @@ export function analyzeNetworkSignals(
           `TLS-стек відповідає ${claimed === "chrome" ? "Chrome" : "Firefox"}`,
           `Маркери: ${stack.markers.join(", ")}; JA4_b ${cipherHash ?? "—"} збігається з еталоном. curl-impersonate та подібні інструменти відтворюють і це — перевірка відсікає лише чужі TLS-стеки.`,
           stackDetails,
+        ),
+      );
+    }
+
+    const expectsPq =
+      (claimed === "chrome" && (uaSummary.browserVersion ?? 0) >= 131) ||
+      (claimed === "firefox" && (uaSummary.browserVersion ?? 0) >= 132);
+    if (expectsPq && tls.hasPqKeyExchange === false) {
+      checks.push(
+        makeCheck(
+          "tls_no_pq_key_exchange",
+          "tls",
+          "inaccuracy",
+          "У ClientHello відсутній постквантовий обмін ключами (X25519MLKEM768)",
+          `Сучасний ${claimed} ${uaSummary.browserVersion} стандартно пропонує групу 0x11ec/0x6399 (X25519MLKEM768) у supported_groups, але її немає — ознака старого TLS-стеку, MITM-проксі або кастомної бібліотеки.`,
+          stackDetails,
+        ),
+      );
+    }
+
+    if (
+      tlsH2Tcp.probeSource === "proxy_headers" &&
+      tls.hasPqKeyExchange === true &&
+      tls.hasPqKeyShare === false
+    ) {
+      checks.push(
+        makeCheck(
+          "tls_pq_keyshare_missing",
+          "tls",
+          "problem",
+          "ML-KEM заявлено у supported_groups, але key_share відсутній",
+          `ClientHello оголошує групу X25519MLKEM768 (0x11ec/0x6399) у supported_groups, проте у розширенні key_share (0x0033) немає постквантового ключа (${tls.keyShareLen ?? "?"} B) — типова ознака спуфера TLS/JA4 без генерації реального ML-KEM ключа.`,
+          tlsDetails,
+        ),
+      );
+    }
+
+    if (
+      tlsH2Tcp.probeSource === "proxy_headers" &&
+      tls.keyShareGroups &&
+      tls.keyShareGroups.length > 0
+    ) {
+      const ksBrowser = classifyTlsKeyShareGroups(tls.keyShareGroups);
+      if (ksBrowser && ksBrowser !== claimed) {
+        checks.push(
+          makeCheck(
+            "tls_keyshare_browser_mismatch",
+            "tls",
+            "inaccuracy",
+            `Склад TLS key_share груп відповідає ${ksBrowser === "chrome" ? "Chrome" : "Firefox"}`,
+            `ClientHello key_share містить групи [${tls.keyShareGroups.join(", ")}] — характерно для ${ksBrowser === "chrome" ? "Chrome (ML-KEM + X25519 без P-256)" : "Firefox (ML-KEM + X25519 + P-256)"}, а заявлено ${claimed}.`,
+            tlsDetails,
+          ),
+        );
+      }
+    }
+
+    if (
+      claimed === "chrome" &&
+      (uaSummary.browserVersion ?? 0) >= 135 &&
+      isLegacyChromeAlps(tls.ja4Raw)
+    ) {
+      checks.push(
+        makeCheck(
+          "tls_alps_version_mismatch",
+          "tls",
+          "inaccuracy",
+          "Застарілий ALPS codepoint (0x4469) під версією сучасного Chrome",
+          `Заявлено Chrome ${uaSummary.browserVersion}, але TLS ClientHello містить старий ALPS 0x4469 замість 0x44cd — ознака старого BoringSSL/uTLS під новим User-Agent.`,
+          stackDetails,
+        ),
+      );
+    }
+
+    if (
+      claimed === "chrome" &&
+      (uaSummary.browserVersion ?? 0) >= 106 &&
+      tls.extOrderChanged === false &&
+      (tls.connCount ?? 0) >= 2
+    ) {
+      checks.push(
+        makeCheck(
+          "tls_ext_order_static",
+          "tls",
+          "inaccuracy",
+          "Порядок TLS-розширень не змінюється між з'єднаннями",
+          `Зафіксовано ${tls.connCount} TLS-рукостискання Chrome 106+ з однаковим порядком розширень. Справжній Chrome випадково перемішує розширення ClientHello на кожному новому з'єднанні.`,
+          stackDetails,
+        ),
+      );
+    }
+
+    if (
+      tlsH2Tcp.probeSource === "proxy_headers" &&
+      tls.offeredVersion === "TLS 1.3" &&
+      tls.sessionIdLen !== undefined &&
+      tls.sessionIdLen !== null &&
+      (tls.sessionIdLen === 0 ||
+        (!tls.pskModes && (tls.extensionsCount ?? 0) >= 10))
+    ) {
+      checks.push(
+        makeCheck(
+          "tls_resumption_anomaly",
+          "tls",
+          "inaccuracy",
+          "Аномалія параметрів TLS 1.3 Resumption (Session ID / PSK Modes)",
+          tls.sessionIdLen === 0
+            ? "Session ID має довжину 0 у TLS 1.3 ClientHello — браузери Chrome/Firefox задають 32-байтний compatibility Session ID (RFC 8446)."
+            : "У TLS 1.3 ClientHello відсутнє розширення psk_key_exchange_modes (0x002d).",
+          tlsDetails,
+        ),
+      );
+    }
+  }
+
+  if (tlsH2Tcp.quic && (tlsH2Tcp.quic.ja4 || tlsH2Tcp.quic.transportParams) && isKnownBrowser) {
+    const claimed = uaSummary.browser as "chrome" | "firefox";
+    const quicStack = classifyQuicStack({
+      ja4Raw: tlsH2Tcp.quic.ja4Raw,
+      hasGoogleParam: tlsH2Tcp.quic.hasGoogleParam,
+    });
+    const quicDetails: NetworkCheckDetail[] = [
+      { label: "QUIC Версія", value: tlsH2Tcp.quic.version ?? "—" },
+      { label: "QUIC JA4", value: tlsH2Tcp.quic.ja4 ?? "—" },
+      { label: "Transport Params", value: tlsH2Tcp.quic.transportParams ?? "—" },
+      {
+        label: "GREASE Bit / MaxData / Idle",
+        value: `${String(tlsH2Tcp.quic.hasGreaseBit ?? "—")} / ${tlsH2Tcp.quic.initialMaxData ?? "—"} / ${tlsH2Tcp.quic.maxIdleTimeout ?? "—"}`,
+      },
+    ];
+    if (quicStack && quicStack !== claimed) {
+      checks.push(
+        makeCheck(
+          "quic_stack_mismatch",
+          "tls",
+          "problem",
+          `QUIC Initial стек (${quicStack}) суперечить User-Agent (${claimed})`,
+          `Зафіксовано QUIC-параметри ${quicStack}, але браузер заявляє ${claimed}.`,
+          quicDetails,
+        ),
+      );
+    } else {
+      checks.push(
+        makeCheck(
+          "quic_ok",
+          "tls",
+          "ok",
+          `QUIC Initial (${tlsH2Tcp.quic.version ?? "v1"}) узгоджено`,
+          `JA4 ${tlsH2Tcp.quic.ja4 ?? "—"}, transport_parameters [${tlsH2Tcp.quic.transportParams ?? "—"}].`,
+          quicDetails,
         ),
       );
     }
@@ -441,6 +666,33 @@ export function analyzeNetworkSignals(
     { label: "JA4H", value: http.ja4h ?? "невідомо" },
     { label: "JA4H scope", value: http.fingerprintScope },
     { label: "Порядок заголовків", value: http.headerOrder ?? "невідомо" },
+    ...(http.headerPriority
+      ? [{ label: "H2 Header Priority", value: http.headerPriority }]
+      : []),
+    ...(http.initialWindowSize !== undefined && http.initialWindowSize !== null
+      ? [
+          {
+            label: "H2 Flow Control",
+            value: `initWin=${http.initialWindowSize} | connWU=${http.connWindowUpdateCount ?? 0} | streamWU=${http.streamWindowUpdateCount ?? 0}${http.streamWindowUpdates ? ` (${http.streamWindowUpdates})` : ""}${http.hasTeTrailers !== undefined && http.hasTeTrailers !== null ? ` | te:trailers=${http.hasTeTrailers}` : ""}${http.hpackStats ? ` | hpack=${http.hpackStats}` : ""}`,
+          },
+        ]
+      : http.hpackStats
+        ? [{ label: "HPACK Huffman", value: `${http.hpackStats} (huffman=${String(http.hpackHuffman ?? "—")})` }]
+        : []),
+    ...(http.navAccept
+      ? [{ label: "Nav Accept", value: http.navAccept }]
+      : []),
+    ...(http.navHeaderOrder
+      ? [{ label: "Nav Header Order", value: http.navHeaderOrder }]
+      : []),
+    ...(http.navUpgradeInsecureRequests || http.navPriority || http.navSecFetchUser
+      ? [
+          {
+            label: "Nav UIR / SecFetchUser / Priority",
+            value: `${http.navUpgradeInsecureRequests ?? "—"} / ${http.navSecFetchUser ?? "—"} / ${http.navPriority ?? "—"}`,
+          },
+        ]
+      : []),
   ];
 
   const protoRaw = (http.version ?? "").toLowerCase();
@@ -573,7 +825,7 @@ export function analyzeNetworkSignals(
       http.settings,
       http.windowUpdate !== null ? String(http.windowUpdate) : null,
     );
-    const ref = H2_REFERENCES[claimed];
+    const ref = getPrimaryH2Reference(claimed);
     const h2RefDetails: NetworkCheckDetail[] = [
       ...httpDetails,
       { label: "SETTINGS (факт.)", value: http.settings },
@@ -652,6 +904,196 @@ export function analyzeNetworkSignals(
     }
   }
 
+  // Перевірки HTTP-заголовків (Sec-Fetch-*, Accept-Encoding, порядок заголовків з проксі)
+  if (isKnownBrowser && httpHeaders) {
+    const hasSecFetch = Boolean(
+      httpHeaders.get("sec-fetch-site") ||
+        httpHeaders.get("sec-fetch-mode") ||
+        httpHeaders.get("sec-fetch-dest"),
+    );
+    if (!hasSecFetch) {
+      checks.push(
+        makeCheck(
+          "http_sec_fetch_missing",
+          "http_protocol",
+          "inaccuracy",
+          "Відсутні заголовки Sec-Fetch-*",
+          `Запит від ${uaSummary.browser} не містить Sec-Fetch-Site/Mode/Dest (або вони вирізані проксі).`,
+          httpDetails,
+        ),
+      );
+    }
+
+    const isHttpsConn =
+      tlsH2Tcp.probeSource === "proxy_headers" ||
+      (httpHeaders.get("x-forwarded-proto") ?? "").toLowerCase() === "https";
+    const acceptEnc = (httpHeaders.get("accept-encoding") ?? "").toLowerCase();
+    const expectsBrotli =
+      (uaSummary.browser === "chrome" && (uaSummary.browserVersion ?? 0) >= 123) ||
+      (uaSummary.browser === "firefox" && (uaSummary.browserVersion ?? 0) >= 126);
+    if (
+      isHttpsConn &&
+      expectsBrotli &&
+      acceptEnc &&
+      (!acceptEnc.includes("br") || !acceptEnc.includes("zstd"))
+    ) {
+      checks.push(
+        makeCheck(
+          "http_accept_encoding_anomaly",
+          "http_protocol",
+          "inaccuracy",
+          "Нетиповий Accept-Encoding для HTTPS-з'єднання",
+          `Отримано Accept-Encoding: "${acceptEnc}" без Brotli/zstd, хоча сучасний ${uaSummary.browser} оголошує br та zstd по HTTPS.`,
+          httpDetails,
+        ),
+      );
+    }
+  }
+
+  if (
+    isKnownBrowser &&
+    http.fingerprintScope === "request" &&
+    http.headerOrder
+  ) {
+    const orderIssue = checkHttpHeaderOrderConsistency(
+      uaSummary.browser as "chrome" | "firefox",
+      http.headerOrder,
+    );
+    if (orderIssue) {
+      checks.push(
+        makeCheck(
+          "http_header_order_browser_mismatch",
+          "http_protocol",
+          orderIssue.includes("sec-ch-ua") ? "problem" : "inaccuracy",
+          orderIssue.includes("sec-ch-ua")
+            ? "Wire-заголовки HTTP містять Sec-CH-UA під User-Agent Firefox"
+            : `Порядок HTTP-заголовків не відповідає ${uaSummary.browser}`,
+          `Go-проксі зафіксував аномалію заголовків: ${orderIssue}.`,
+          httpDetails,
+        ),
+      );
+    }
+  }
+
+  if (isKnownBrowser && http.navAccept) {
+    const navIssue = checkNavAcceptConsistency(
+      uaSummary.browser as "chrome" | "firefox",
+      uaSummary.browserVersion,
+      http.navAccept,
+    );
+    if (navIssue) {
+      checks.push(
+        makeCheck(
+          "http_nav_accept_mismatch",
+          "http_protocol",
+          "inaccuracy",
+          `Навігаційний Accept не відповідає ${uaSummary.browser}`,
+          `${navIssue} (Accept: ${http.navAccept}).`,
+          httpDetails,
+        ),
+      );
+    }
+    if (
+      (uaSummary.browserVersion ?? 0) >= 126 &&
+      http.navUpgradeInsecureRequests !== "1"
+    ) {
+      checks.push(
+        makeCheck(
+          "http_nav_headers_anomaly",
+          "http_protocol",
+          "inaccuracy",
+          "У навігаційному запиті відсутній Upgrade-Insecure-Requests: 1",
+          `Сучасний ${uaSummary.browser} ${uaSummary.browserVersion} надсилає Upgrade-Insecure-Requests: 1 при document-навігації (отримано "${http.navUpgradeInsecureRequests ?? "—"}").`,
+          httpDetails,
+        ),
+      );
+    }
+  }
+
+  if (isKnownBrowser && http.navHeaderOrder) {
+    const navOrderIssue = checkHttpHeaderOrderConsistency(
+      uaSummary.browser as "chrome" | "firefox",
+      http.navHeaderOrder,
+    );
+    if (navOrderIssue) {
+      checks.push(
+        makeCheck(
+          "http_nav_header_order_mismatch",
+          "http_protocol",
+          navOrderIssue.includes("sec-ch-ua") ? "problem" : "inaccuracy",
+          navOrderIssue.includes("sec-ch-ua")
+            ? "Навігаційні заголовки містять Sec-CH-UA під User-Agent Firefox"
+            : `Порядок навігаційних заголовків не відповідає ${uaSummary.browser}`,
+          `Go-проксі зафіксував аномалію в навігаційному запиті: ${navOrderIssue}.`,
+          httpDetails,
+        ),
+      );
+    }
+  }
+
+  if (
+    isKnownBrowser &&
+    connProto === "h2" &&
+    http.initialWindowSize !== undefined &&
+    http.initialWindowSize !== null
+  ) {
+    const claimed = uaSummary.browser as "chrome" | "firefox";
+    const h2FlowMismatch =
+      (claimed === "chrome" && http.initialWindowSize === 131072) ||
+      (claimed === "firefox" && http.initialWindowSize === 6291456);
+    if (h2FlowMismatch) {
+      checks.push(
+        makeCheck(
+          "http2_flow_control_mismatch",
+          "http_protocol",
+          "inaccuracy",
+          "Початковий розмір вікна HTTP/2 (Flow Control) належить іншому браузеру",
+          `INITIAL_WINDOW_SIZE = ${http.initialWindowSize}, що типово для ${claimed === "chrome" ? "Firefox (131072)" : "Chrome (6291456)"}, а не для ${claimed}.`,
+          httpDetails,
+        ),
+      );
+    }
+  }
+
+  if (
+    uaSummary.browser === "firefox" &&
+    connProto === "h2" &&
+    http.fingerprintScope === "request" &&
+    http.hasTeTrailers === false
+  ) {
+    checks.push(
+      makeCheck(
+        "http2_te_trailers_mismatch",
+        "http_protocol",
+        "inaccuracy",
+        "У HTTP/2-запиті Firefox відсутній заголовок te: trailers",
+        "Стек Firefox Necko додає заголовок te: trailers у HTTP/2-запити; його відсутність типова для проксі-трансляції або HTTP-клієнта не на базі Gecko.",
+        httpDetails,
+      ),
+    );
+  }
+
+  if (
+    isKnownBrowser &&
+    connProto === "h2" &&
+    http.fingerprintScope === "request" &&
+    http.hpackHuffman === false
+  ) {
+    const totalLiterals = Number((http.hpackStats ?? "").split("/")[1] ?? 0);
+    if (totalLiterals >= 4) {
+      checks.push(
+        makeCheck(
+          "http2_hpack_no_huffman",
+          "http_protocol",
+          "inaccuracy",
+          "HTTP/2 HPACK без стиснення Хаффмана",
+          `Жоден з ${totalLiterals} рядкових літералів HPACK не використав Huffman-кодування (${http.hpackStats}) — нетипово для двигунів Chrome і Firefox, властиво сирим/кастомним HTTP/2-клієнтам.`,
+          httpDetails,
+        ),
+      );
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // 3. TCP/IP (p0f / TTL / Window Size / MSS / MTU)
   // ---------------------------------------------------------------------------
@@ -678,6 +1120,12 @@ export function analyzeNetworkSignals(
       value: tcpIp.wscale !== null ? String(tcpIp.wscale) : "невідомо",
     },
     { label: "TCP Options", value: tcpIp.tcpOptions ?? "невідомо" },
+    ...(tcpIp.df !== undefined && tcpIp.df !== null
+      ? [{ label: "IP DF (Don't Fragment)", value: tcpIp.df ? "так" : "ні" }]
+      : []),
+    ...(tcpIp.ecn != null || tcpIp.tsVal != null
+      ? [{ label: "ECN / TSVal", value: `${String(tcpIp.ecn ?? "—")} / ${tcpIp.tsVal ?? "—"}` }]
+      : []),
     { label: "p0f", value: tcpIp.p0f ?? "немає" },
     { label: "Джерело TCP", value: tcpIp.source ?? "невідомо" },
   ];
@@ -820,15 +1268,88 @@ export function analyzeNetworkSignals(
       );
     }
 
+    if (
+      claimedFamily &&
+      tcpIp.wscale !== null &&
+      tcpIp.source?.startsWith("syn_exact") &&
+      !isTcpWScalePlausible(claimedFamily, tcpIp.wscale)
+    ) {
+      checks.push(
+        makeCheck(
+          "tcp_wscale_unusual",
+          "tcp_ip",
+          "inaccuracy",
+          `Нетиповий TCP Window Scale (${tcpIp.wscale}) для ${claimedFamily}`,
+          `У SYN-пакеті зафіксовано WScale=${tcpIp.wscale}, що нехарактерно для сучасних десктопних ОС.`,
+          tcpDetails,
+        ),
+      );
+    }
+
+    if (
+      tcpIp.source?.startsWith("syn_exact") &&
+      tcpIp.ipVersion !== 6 &&
+      tcpIp.df === false &&
+      (uaSummary.os === "windows" || uaSummary.os === "macos" || uaSummary.os === "linux")
+    ) {
+      checks.push(
+        makeCheck(
+          "tcp_df_unset",
+          "tcp_ip",
+          "inaccuracy",
+          "Прапор IP DF (Don't Fragment) вимкнено у SYN-пакеті",
+          `У сучасної ОС (${uaSummary.os}) вихідний TCP SYN має DF=true; DF=false часто вказує на raw-генератор пакетів або тунельний проксі.`,
+          tcpDetails,
+        ),
+      );
+    }
+
+    if (tcpIp.source?.startsWith("syn_exact") && tcpIp.tsVal === 0) {
+      checks.push(
+        makeCheck(
+          "tcp_tsval_zero",
+          "tcp_ip",
+          "inaccuracy",
+          "Нульовий TCP Timestamp (TSval === 0) у SYN-пакеті",
+          "SYN-пакет містить опцію Timestamps (kind 8) зі значенням TSval=0 — нетипово для живого мережевого стеку ОС, трапляється у raw/синтетичних генераторах пакетів.",
+          tcpDetails,
+        ),
+      );
+    }
+
     // RTT: TCP-рукостискання (сервер ↔ той, хто відкрив TCP) проти HTTP RTT з
     // браузера (браузер ↔ сервер). Для HTTP/SOCKS-проксі перше — до вихідного
     // вузла, друге — повний шлях через проксі, тож розрив виходить великим.
     const tcpRtt = tcpIp.rttMs ?? null;
     const httpRtt = clientContext.httpRttMs ?? null;
+    const tlsRtt = tls.handshakeRttMs ?? null;
     const rttDetails: NetworkCheckDetail[] = [
       { label: "TCP RTT (сервер)", value: tcpRtt !== null ? `${tcpRtt} мс` : "невідомо" },
+      ...(tlsRtt !== null
+        ? [{ label: "TLS Handshake RTT (сервер)", value: `${tlsRtt} мс` }]
+        : []),
       { label: "HTTP RTT (браузер, мін.)", value: httpRtt !== null ? `${httpRtt} мс` : "невідомо" },
     ];
+    const isRemoteProbe = Boolean(tlsH2Tcp.probeIp && !isPrivateOrLoopbackIp(tlsH2Tcp.probeIp));
+    if (
+      tcpRtt !== null &&
+      tcpRtt > 0 &&
+      tlsRtt !== null &&
+      tlsRtt >= tcpRtt * 4 &&
+      tlsRtt - tcpRtt >= 80 &&
+      isRemoteProbe
+    ) {
+      checks.push(
+        makeCheck(
+          "rtt_tls_proxy_gap",
+          "tcp_ip",
+          "inaccuracy",
+          "Пасивний JA4L розрив: TLS RTT значно вищий за TCP SYN RTT",
+          `TLS handshake тривав ${tlsRtt} мс при TCP SYN RTT ${tcpRtt} мс (різниця ${(tlsRtt - tcpRtt).toFixed(1)} мс). Ознака віддаленого релея (SOCKS5 / HTTP CONNECT): TCP закінчується на проксі-сервері, а TLS іде до браузера.`,
+          rttDetails,
+        ),
+      );
+    }
     if (tcpRtt === null || httpRtt === null) {
       checks.push(
         makeCheck(
@@ -1052,9 +1573,10 @@ export function analyzeNetworkSignals(
   const measuredAt = clientContext.measuredAt ? new Date(clientContext.measuredAt) : new Date();
   const tzMoment = Number.isNaN(measuredAt.getTime()) ? new Date() : measuredAt;
 
-  // (а) Фактичний зсув JS vs назва зони браузера на той самий момент.
+  // (а) Фактичний зсув JS vs назва зони браузера на той самий момент + сезонний DST + Clock Skew.
   if (browserTz && Number.isFinite(clientContext.timezoneOffsetMinutes)) {
-    const expected = getTimeZoneOffsetMinutes(canonicalizeTimeZone(browserTz), tzMoment);
+    const canonBrowser = canonicalizeTimeZone(browserTz);
+    const expected = getTimeZoneOffsetMinutes(canonBrowser, tzMoment);
     if (expected !== null && expected !== clientContext.timezoneOffsetMinutes) {
       checks.push(
         makeCheck(
@@ -1071,6 +1593,89 @@ export function analyzeNetworkSignals(
               value: `UTC${formatOffset(clientContext.timezoneOffsetMinutes)}`,
             },
             { label: "Момент", value: tzMoment.toISOString() },
+          ],
+        ),
+      );
+    }
+
+    if (
+      typeof clientContext.janOffsetMinutes === "number" &&
+      typeof clientContext.julOffsetMinutes === "number"
+    ) {
+      const year = tzMoment.getUTCFullYear();
+      const expectedJan = getTimeZoneOffsetMinutes(
+        canonBrowser,
+        new Date(Date.UTC(year, 0, 15, 12, 0, 0)),
+      );
+      const expectedJul = getTimeZoneOffsetMinutes(
+        canonBrowser,
+        new Date(Date.UTC(year, 6, 15, 12, 0, 0)),
+      );
+      if (
+        (expectedJan !== null && expectedJan !== clientContext.janOffsetMinutes) ||
+        (expectedJul !== null && expectedJul !== clientContext.julOffsetMinutes)
+      ) {
+        checks.push(
+          makeCheck(
+            "timezone_dst_mismatch",
+            "ip_intel",
+            "problem",
+            "Статична підміна часового поясу (порушено DST-перехід)",
+            `Для зони ${browserTz} очікуються зсуви січень/липень UTC${formatOffset(expectedJan)} / UTC${formatOffset(expectedJul)}, але Date.getTimezoneOffset() дав UTC${formatOffset(clientContext.janOffsetMinutes)} / UTC${formatOffset(clientContext.julOffsetMinutes)}. Типовий слід фіксованої підміни offset без врахування літнього/зимового часу.`,
+            [
+              { label: "Intl timeZone", value: browserTz },
+              {
+                label: "Очікувано (січ/лип)",
+                value: `UTC${formatOffset(expectedJan)} / UTC${formatOffset(expectedJul)}`,
+              },
+              {
+                label: "Фактично (січ/лип)",
+                value: `UTC${formatOffset(clientContext.janOffsetMinutes)} / UTC${formatOffset(clientContext.julOffsetMinutes)}`,
+              },
+              ...(clientContext.dateStringTz
+                ? [{ label: "Date.toString() TZ", value: clientContext.dateStringTz }]
+                : []),
+            ],
+          ),
+        );
+      }
+    }
+
+    if (
+      clientContext.dateStringTz &&
+      isDateStringTzContradictory(clientContext.dateStringTz, expected)
+    ) {
+      checks.push(
+        makeCheck(
+          "timezone_datestring_mismatch",
+          "ip_intel",
+          "problem",
+          "Date.prototype.toString() розкриває інший часовий пояс",
+          `Intl вказує на ${browserTz} (UTC${formatOffset(expected)}), але Date.toString() виводить "${clientContext.dateStringTz}". Ознака часткової підміни часового поясу.`,
+          [
+            { label: "Intl timeZone", value: `${browserTz} (UTC${formatOffset(expected)})` },
+            { label: "Date.toString() TZ", value: clientContext.dateStringTz },
+          ],
+        ),
+      );
+    }
+  }
+
+  if (clientContext.measuredAt && !Number.isNaN(measuredAt.getTime())) {
+    const skewMs = Math.abs(Date.now() - measuredAt.getTime());
+    if (skewMs > 5 * 60 * 1000) {
+      const skewMin = Math.round(skewMs / 60_000);
+      checks.push(
+        makeCheck(
+          "clock_skew_detected",
+          "ip_intel",
+          skewMs > 60 * 60 * 1000 ? "problem" : "inaccuracy",
+          `Розсинхронізація системного годинника (${skewMin} хв)`,
+          `Час браузера (${measuredAt.toISOString()}) відрізняється від серверного UTC на ~${skewMin} хв.`,
+          [
+            { label: "Час браузера", value: measuredAt.toISOString() },
+            { label: "Сервер UTC", value: new Date().toISOString() },
+            { label: "Розбіжність", value: `${skewMin} хв` },
           ],
         ),
       );
@@ -1160,7 +1765,7 @@ export function analyzeNetworkSignals(
       checks.push(
         makeCheck(
           "headers_vs_js_mismatch",
-          "ip_intel",
+          "headers_js_api",
           "problem",
           "Розбіжність між HTTP-заголовками та JS API",
           uaMismatch
@@ -1181,7 +1786,7 @@ export function analyzeNetworkSignals(
       checks.push(
         makeCheck(
           "headers_vs_js_ok",
-          "ip_intel",
+          "headers_js_api",
           "ok",
           "HTTP-заголовки узгоджені з JS-оточенням",
           "User-Agent і Client Hints збігаються між серверними заголовками та клієнтським JS.",
@@ -1322,7 +1927,26 @@ export function analyzeNetworkSignals(
       label: "Типи кандидатів",
       value: webrtc.candidateTypes.length > 0 ? webrtc.candidateTypes.join(", ") : "немає",
     },
+    ...(webrtc.relatedAddresses && webrtc.relatedAddresses.length > 0
+      ? [{ label: "raddr (ICE)", value: webrtc.relatedAddresses.join(", ") }]
+      : []),
+    ...(webrtc.iframePublicIps && webrtc.iframePublicIps.length > 0
+      ? [{ label: "Iframe WebRTC IP", value: webrtc.iframePublicIps.join(", ") }]
+      : []),
+    ...(webrtc.sdpEngine
+      ? [
+          {
+            label: "SDP Engine / ufrag / pwd",
+            value: `${webrtc.sdpEngine} (${webrtc.sdpOrigin ?? "—"}) | ufrag=${webrtc.sdpIceUfragLen ?? "—"}${webrtc.sdpIceUfragHexOnly ? "hex" : ""} pwd=${webrtc.sdpIcePwdLen ?? "—"} extmap=${String(webrtc.sdpHasExtmapAllowMixed ?? "—")}${webrtc.sdpMaxMessageSize != null ? ` maxMsg=${webrtc.sdpMaxMessageSize}` : ""}`,
+          },
+        ]
+      : []),
   ];
+
+  const leakedRelatedPrivate = (webrtc.relatedAddresses ?? []).filter((ip) => {
+    const c = canonicalizeIp(ip);
+    return Boolean(c && isPrivateOrLoopbackIp(c.ip) && !webrtc.localIps.includes(c.ip));
+  });
 
   // Еталонні адреси: те, що бачить сайт, і те, що бачить зовнішня проба.
   const referenceIps = [httpCanon, probeCanon].filter(
@@ -1415,14 +2039,17 @@ export function analyzeNetworkSignals(
           webrtcDetails,
         ),
       );
-    } else if (webrtc.localIps.length > 0) {
+    } else if (webrtc.localIps.length > 0 || leakedRelatedPrivate.length > 0) {
+      const disclosedLocals = Array.from(
+        new Set([...webrtc.localIps, ...leakedRelatedPrivate]),
+      );
       checks.push(
         makeCheck(
           "webrtc_local_ip",
           "webrtc",
           "inaccuracy",
           "WebRTC розкриває локальну LAN IP-адресу",
-          `Відкритий локальний IP (${webrtc.localIps.join(", ")}) замість маскування через mDNS (.local).`,
+          `Відкритий локальний IP (${disclosedLocals.join(", ")}) замість маскування через mDNS (.local).`,
           webrtcDetails,
         ),
       );
@@ -1438,6 +2065,55 @@ export function analyzeNetworkSignals(
         ),
       );
     }
+  }
+
+  if (webrtc.iframeMismatch) {
+    checks.push(
+      makeCheck(
+        "webrtc_iframe_leak",
+        "webrtc",
+        "problem",
+        "WebRTC у чистому iframe дав інший результат (часткова підміна)",
+        `WebRTC в ізольованому about:blank iframe розкрив публічні IP [${(webrtc.iframePublicIps ?? []).join(", ")}], які не збігаються з головним вікном [${webrtcPublic.map((c) => c.ip).join(", ") || "заблоковано"}].`,
+        webrtcDetails,
+      ),
+    );
+  }
+
+  if (
+    isKnownBrowser &&
+    webrtc.sdpEngine &&
+    webrtc.sdpEngine !== "unknown" &&
+    webrtc.sdpEngine !== uaSummary.browser
+  ) {
+    checks.push(
+      makeCheck(
+        "webrtc_sdp_engine_mismatch",
+        "webrtc",
+        "problem",
+        `WebRTC SDP належить рушію ${webrtc.sdpEngine}, а заявлено ${uaSummary.browser}`,
+        `Рядок походження WebRTC SDP (${webrtc.sdpOrigin ?? "—"}) є нативним підписом стеку ${webrtc.sdpEngine}, що суперечить User-Agent ${uaSummary.browser}.`,
+        webrtcDetails,
+      ),
+    );
+  }
+
+  if (
+    isKnownBrowser &&
+    webrtc.sdpMaxMessageSize != null &&
+    ((uaSummary.browser === "chrome" && webrtc.sdpMaxMessageSize === 1073741823) ||
+      (uaSummary.browser === "firefox" && webrtc.sdpMaxMessageSize === 262144))
+  ) {
+    checks.push(
+      makeCheck(
+        "webrtc_sdp_sctp_mismatch",
+        "webrtc",
+        "problem",
+        `WebRTC SCTP a=max-message-size (${webrtc.sdpMaxMessageSize}) належить іншому браузеру`,
+        `Оголошено SCTP max-message-size=${webrtc.sdpMaxMessageSize}, що характерно для ${uaSummary.browser === "chrome" ? "Firefox (1073741823)" : "Chrome (262144)"}, а не для ${uaSummary.browser}.`,
+        webrtcDetails,
+      ),
+    );
   }
 
   if (extraChecks && extraChecks.length > 0) {
@@ -1513,7 +2189,7 @@ export function analyzeNetworkSignals(
 /** Мінімальний розрив HTTP RTT − TCP RTT, з якого він вважається суттєвим. */
 const RTT_GAP_MIN_MS = 40;
 
-export const RULES_VERSION = "2026.12.13-2";
+export const RULES_VERSION = "2026.12.14-6";
 
 function formatOffset(minutes: number | null): string {
   if (minutes === null || !Number.isFinite(minutes)) return "?";

@@ -3,16 +3,23 @@
 import { detectVersionFeatures } from "@/modules/lieDetection/versionFeatures";
 import type {
   ApiIntegrityEntry,
+  CrossIntlInfo,
   HighEntropyUaData,
   IntlInfo,
+  IntlBuildInfo,
   LieDetectionSubmission,
+  NavigatorIdentityInfo,
   PrototypeTamperPayload,
+  RealmHttpEcho,
   RealmSnapshot,
   WebGlInfo,
+  WorkerUaDataSnapshot,
 } from "@/modules/lieDetection/types";
 
 interface NavigatorWithExtra extends Navigator {
   deviceMemory?: number;
+  oscpu?: string;
+  buildID?: string;
   userAgentData?: {
     brands?: Array<{ brand: string; version: string }>;
     mobile?: boolean;
@@ -27,6 +34,8 @@ interface NavigatorWithExtra extends Navigator {
       model?: string;
       uaFullVersion?: string;
       fullVersionList?: Array<{ brand: string; version: string }>;
+      wow64?: boolean;
+      formFactors?: string[];
     }>;
   };
 }
@@ -40,6 +49,8 @@ interface CallableInspection {
   actualName: string | null;
   lengthValid: boolean;
   actualLength: number | null;
+  nameDescriptorValid: boolean | null;
+  lengthDescriptorValid: boolean | null;
   illegalReceiverThrowsTypeError: boolean | null;
   cyclicProtoCaught: boolean | null;
   objectCreateToStringThrows: boolean | null;
@@ -64,17 +75,37 @@ function emptyRealmSnapshot(error?: string): RealmSnapshot {
     error,
     userAgent: null,
     platform: null,
+    oscpu: null,
     hardwareConcurrency: null,
     deviceMemory: null,
     languages: [],
     language: null,
     timezone: null,
     timezoneOffsetMinutes: null,
+    temporalTimeZone: null,
+    temporalOffsetMinutes: null,
+    screen: null,
     locale: null,
     webgl: null,
     webdriver: null,
     hasWebdriverProp: false,
     userAgentData: null,
+  };
+}
+
+function parseTemporalOffsetMinutes(offset: string | null | undefined): number | null {
+  if (!offset) return null;
+  if (offset === "Z") return 0;
+  const m = /^([+-])(\d{2}):(\d{2})/.exec(offset.trim());
+  if (!m) return null;
+  const sign = m[1] === "-" ? -1 : 1;
+  return sign * (Number(m[2]) * 60 + Number(m[3]));
+}
+
+interface TemporalLike {
+  Now?: {
+    timeZoneId?: () => string;
+    zonedDateTimeISO?: () => { offset?: string };
   };
 }
 
@@ -147,6 +178,7 @@ function readRealmFromGlobal(
   intlCtor: typeof Intl,
   dateCtor: typeof Date,
   doc: Document | null,
+  win?: Window | null,
 ): RealmSnapshot {
   let timezone: string | null = null;
   let locale: string | null = null;
@@ -166,6 +198,45 @@ function readRealmFromGlobal(
     timezoneOffsetMinutes = null;
   }
 
+  let temporalTimeZone: string | null = null;
+  let temporalOffsetMinutes: number | null = null;
+  try {
+    const temporalObj = (
+      (win as unknown as { Temporal?: TemporalLike } | undefined)?.Temporal ??
+      (globalThis as unknown as { Temporal?: TemporalLike }).Temporal
+    );
+    if (temporalObj?.Now) {
+      if (typeof temporalObj.Now.timeZoneId === "function") {
+        temporalTimeZone = String(temporalObj.Now.timeZoneId() ?? "") || null;
+      }
+      if (typeof temporalObj.Now.zonedDateTimeISO === "function") {
+        temporalOffsetMinutes = parseTemporalOffsetMinutes(
+          temporalObj.Now.zonedDateTimeISO()?.offset,
+        );
+      }
+    }
+  } catch {
+    temporalTimeZone = null;
+    temporalOffsetMinutes = null;
+  }
+
+  let screenSnap: RealmSnapshot["screen"] = null;
+  try {
+    const scr = win?.screen;
+    if (scr) {
+      screenSnap = {
+        width: scr.width ?? 0,
+        height: scr.height ?? 0,
+        availWidth: scr.availWidth ?? 0,
+        availHeight: scr.availHeight ?? 0,
+        colorDepth: scr.colorDepth ?? 0,
+        devicePixelRatio: win?.devicePixelRatio ?? 1,
+      };
+    }
+  } catch {
+    screenSnap = null;
+  }
+
   let webdriver: boolean | null = null;
   let hasWebdriverProp = false;
   try {
@@ -180,6 +251,7 @@ function readRealmFromGlobal(
     supported: true,
     userAgent: typeof nav.userAgent === "string" ? nav.userAgent : null,
     platform: typeof nav.platform === "string" ? nav.platform : null,
+    oscpu: typeof nav.oscpu === "string" ? nav.oscpu : null,
     hardwareConcurrency:
       typeof nav.hardwareConcurrency === "number"
         ? nav.hardwareConcurrency
@@ -192,14 +264,53 @@ function readRealmFromGlobal(
     language: typeof nav.language === "string" ? nav.language : null,
     timezone,
     timezoneOffsetMinutes,
+    temporalTimeZone,
+    temporalOffsetMinutes,
+    screen: screenSnap,
     locale,
     webgl: collectWebGlInWindow(doc),
     webdriver,
     hasWebdriverProp,
     userAgentData: null,
+    httpEcho: null,
+    workerIntegrity: null,
   };
 }
 
+async function collectMainHttpEcho(): Promise<RealmHttpEcho | null> {
+  if (typeof fetch !== "function") return null;
+  try {
+    const res = await Promise.race([
+      fetch("/api/network/worker-echo", {
+        cache: "no-store",
+        credentials: "same-origin",
+      }),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+    ]);
+    if (!res || !res.ok) {
+      return { ok: false, ua: null, secChUa: null, secChPlatform: null, secChMobile: null, acceptLanguage: null };
+    }
+    const data = (await res.json()) as Record<string, unknown>;
+    return {
+      ok: true,
+      ua: typeof data.ua === "string" ? data.ua : null,
+      secChUa: typeof data.secChUa === "string" ? data.secChUa : null,
+      secChPlatform: typeof data.secChPlatform === "string" ? data.secChPlatform : null,
+      secChMobile: typeof data.secChMobile === "string" ? data.secChMobile : null,
+      secChPlatformVersion: typeof data.secChPlatformVersion === "string" ? data.secChPlatformVersion : null,
+      secChArch: typeof data.secChArch === "string" ? data.secChArch : null,
+      secChBitness: typeof data.secChBitness === "string" ? data.secChBitness : null,
+      secChModel: typeof data.secChModel === "string" ? data.secChModel : null,
+      secChFullVersionList: typeof data.secChFullVersionList === "string" ? data.secChFullVersionList : null,
+      secChWow64: typeof data.secChWow64 === "string" ? data.secChWow64 : null,
+      secChFormFactors: typeof data.secChFormFactors === "string" ? data.secChFormFactors : null,
+      acceptLanguage: typeof data.acceptLanguage === "string" ? data.acceptLanguage : null,
+      secFetchDest: typeof data.secFetchDest === "string" ? data.secFetchDest : null,
+    };
+  } catch {
+    return { ok: false, ua: null, secChUa: null, secChPlatform: null, secChMobile: null, acceptLanguage: null };
+  }
+}
 function collectMainRealmSnapshot(): RealmSnapshot {
   try {
     return readRealmFromGlobal(
@@ -207,6 +318,7 @@ function collectMainRealmSnapshot(): RealmSnapshot {
       Intl,
       Date,
       document,
+      window,
     );
   } catch (error) {
     return emptyRealmSnapshot(
@@ -217,12 +329,14 @@ function collectMainRealmSnapshot(): RealmSnapshot {
 
 function collectIframeRealmSnapshot(): {
   snapshot: RealmSnapshot;
+  iframeNav: NavigatorWithExtra | null;
   iframeFnToString: ((this: unknown) => string) | null;
   cleanup: () => void;
 } {
   if (typeof document === "undefined" || !document.body) {
     return {
       snapshot: emptyRealmSnapshot("Document body unavailable."),
+      iframeNav: null,
       iframeFnToString: null,
       cleanup: () => {},
     };
@@ -247,16 +361,19 @@ function collectIframeRealmSnapshot(): {
     if (!win || !win.navigator) {
       return {
         snapshot: emptyRealmSnapshot("Iframe contentWindow недоступний."),
+        iframeNav: null,
         iframeFnToString: null,
         cleanup: () => iframe.remove(),
       };
     }
 
+    const iframeNav = win.navigator as NavigatorWithExtra;
     const snapshot = readRealmFromGlobal(
-      win.navigator as NavigatorWithExtra,
+      iframeNav,
       win.Intl ?? Intl,
       win.Date ?? Date,
       doc,
+      win,
     );
 
     const iframeFnToString =
@@ -266,6 +383,7 @@ function collectIframeRealmSnapshot(): {
 
     return {
       snapshot,
+      iframeNav,
       iframeFnToString,
       cleanup: () => iframe.remove(),
     };
@@ -274,6 +392,7 @@ function collectIframeRealmSnapshot(): {
       snapshot: emptyRealmSnapshot(
         error instanceof Error ? error.message : "Iframe realm error.",
       ),
+      iframeNav: null,
       iframeFnToString: null,
       cleanup: () => iframe.remove(),
     };
@@ -282,12 +401,14 @@ function collectIframeRealmSnapshot(): {
 
 function collectBehemothIframeSnapshot(): {
   snapshot: RealmSnapshot;
+  behemothNav: NavigatorWithExtra | null;
   behemothFnToString: ((this: unknown) => string) | null;
   cleanup: () => void;
 } {
   if (typeof document === "undefined" || !document.body) {
     return {
       snapshot: emptyRealmSnapshot("Document body unavailable."),
+      behemothNav: null,
       behemothFnToString: null,
       cleanup: () => {},
     };
@@ -320,6 +441,7 @@ function collectBehemothIframeSnapshot(): {
     if (!win1 || !win1.document?.body) {
       return {
         snapshot: emptyRealmSnapshot("Outer Behemoth iframe недоступний."),
+        behemothNav: null,
         behemothFnToString: null,
         cleanup,
       };
@@ -345,16 +467,19 @@ function collectBehemothIframeSnapshot(): {
     if (!win2 || !win2.navigator) {
       return {
         snapshot: emptyRealmSnapshot("Nested Behemoth iframe недоступний."),
+        behemothNav: null,
         behemothFnToString: null,
         cleanup,
       };
     }
 
+    const behemothNav = win2.navigator as NavigatorWithExtra;
     const snapshot = readRealmFromGlobal(
-      win2.navigator as NavigatorWithExtra,
+      behemothNav,
       win2.Intl ?? Intl,
       win2.Date ?? Date,
       doc2,
+      win2,
     );
 
     const behemothFnToString =
@@ -364,6 +489,7 @@ function collectBehemothIframeSnapshot(): {
 
     return {
       snapshot,
+      behemothNav,
       behemothFnToString,
       cleanup,
     };
@@ -372,25 +498,29 @@ function collectBehemothIframeSnapshot(): {
       snapshot: emptyRealmSnapshot(
         error instanceof Error ? error.message : "Behemoth iframe error.",
       ),
+      behemothNav: null,
       behemothFnToString: null,
       cleanup,
     };
   }
 }
 
-async function collectSrcdocRealmLeak(): Promise<boolean | null> {
+async function collectSrcdocRealmLeak(): Promise<{
+  sharesRealm: boolean | null;
+  snapshot?: RealmSnapshot;
+}> {
   if (typeof document === "undefined" || !document.body) {
-    return null;
+    return { sharesRealm: null };
   }
 
-  return await new Promise<boolean | null>((resolve) => {
+  return await new Promise<{ sharesRealm: boolean | null; snapshot?: RealmSnapshot }>((resolve) => {
     const iframe = document.createElement("iframe");
     iframe.style.display = "none";
     iframe.setAttribute("aria-hidden", "true");
     iframe.srcdoc = "<p></p>";
 
     let settled = false;
-    const finish = (result: boolean | null) => {
+    const finish = (sharesRealm: boolean | null, snapshot?: RealmSnapshot) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -399,7 +529,7 @@ async function collectSrcdocRealmLeak(): Promise<boolean | null> {
       } catch {
         // ignore
       }
-      resolve(result);
+      resolve({ sharesRealm, snapshot });
     };
 
     const timer = setTimeout(() => finish(null), 1500);
@@ -407,13 +537,28 @@ async function collectSrcdocRealmLeak(): Promise<boolean | null> {
     iframe.onload = () => {
       try {
         const win = iframe.contentWindow as
-          | (Window & { Navigator?: unknown })
+          | (Window & {
+              Navigator?: unknown;
+              Intl?: typeof Intl;
+              Date?: typeof Date;
+            })
           | null;
         if (!win) {
           finish(null);
           return;
         }
-        finish(win === window || win.Navigator === window.Navigator);
+        const shares = win === window || win.Navigator === window.Navigator;
+        let snapshot: RealmSnapshot | undefined;
+        if (!shares && win.navigator) {
+          snapshot = readRealmFromGlobal(
+            win.navigator as NavigatorWithExtra,
+            win.Intl ?? Intl,
+            win.Date ?? Date,
+            win.document ?? null,
+            win,
+          );
+        }
+        finish(shares, snapshot);
       } catch {
         finish(null);
       }
@@ -430,7 +575,90 @@ async function collectSrcdocRealmLeak(): Promise<boolean | null> {
 }
 
 const WORKER_SCRIPT = `
-function collectWorkerRealmAsync(done) {
+function collectWorkerIntegrity() {
+  var nav = self.navigator || {};
+  var evalLen = null;
+  try { evalLen = eval.toString().length; } catch (e) {}
+  var stackStyle = "other";
+  try {
+    var st = String(new Error("worker_probe").stack || "");
+    if (/^\\s+at\\s/m.test(st)) stackStyle = "v8";
+    else if (/@/.test(st)) stackStyle = "at_symbol";
+  } catch (e) {}
+  var fnToStringNative = null;
+  try {
+    fnToStringNative = /\\{\\s*\\[native code\\]\\s*\\}/.test(
+      Function.prototype.toString.call(Function.prototype.toString)
+    );
+  } catch (e) { fnToStringNative = false; }
+  var navUaNative = null;
+  try {
+    var proto = (typeof WorkerNavigator !== "undefined" && WorkerNavigator.prototype) || Object.getPrototypeOf(nav);
+    var desc = proto ? Object.getOwnPropertyDescriptor(proto, "userAgent") : null;
+    if (desc) {
+      navUaNative = typeof desc.get === "function" && desc.value === undefined &&
+        /\\{\\s*\\[native code\\]\\s*\\}/.test(Function.prototype.toString.call(desc.get));
+    }
+  } catch (e) { navUaNative = false; }
+  var ownWatch = ["userAgent", "platform", "oscpu", "hardwareConcurrency", "deviceMemory", "languages", "language", "webdriver"];
+  var ownProps = [];
+  try {
+    var names = Object.getOwnPropertyNames(nav);
+    for (var i = 0; i < names.length; i++) {
+      if (ownWatch.indexOf(names[i]) !== -1) ownProps.push(names[i]);
+    }
+  } catch (e) {}
+  return {
+    evalToStringLength: evalLen,
+    errorStackStyle: stackStyle,
+    fnToStringNative: fnToStringNative,
+    navigatorUaGetterNative: navUaNative,
+    navigatorOwnProps: ownProps
+  };
+}
+
+function collectWorkerHttpEcho(echoUrl) {
+  return new Promise(function(resolve) {
+    if (!echoUrl || typeof fetch !== "function") {
+      resolve(null);
+      return;
+    }
+    var timer = setTimeout(function() {
+      resolve({ ok: false, ua: null, secChUa: null, secChPlatform: null, secChMobile: null, acceptLanguage: null });
+    }, 2000);
+    fetch(echoUrl, { cache: "no-store", credentials: "same-origin" })
+      .then(function(res) { return res.ok ? res.json() : null; })
+      .then(function(data) {
+        clearTimeout(timer);
+        if (!data || typeof data !== "object") {
+          resolve({ ok: false, ua: null, secChUa: null, secChPlatform: null, secChMobile: null, acceptLanguage: null });
+          return;
+        }
+        resolve({
+          ok: true,
+          ua: typeof data.ua === "string" ? data.ua : null,
+          secChUa: typeof data.secChUa === "string" ? data.secChUa : null,
+          secChPlatform: typeof data.secChPlatform === "string" ? data.secChPlatform : null,
+          secChMobile: typeof data.secChMobile === "string" ? data.secChMobile : null,
+          secChPlatformVersion: typeof data.secChPlatformVersion === "string" ? data.secChPlatformVersion : null,
+          secChArch: typeof data.secChArch === "string" ? data.secChArch : null,
+          secChBitness: typeof data.secChBitness === "string" ? data.secChBitness : null,
+          secChModel: typeof data.secChModel === "string" ? data.secChModel : null,
+          secChFullVersionList: typeof data.secChFullVersionList === "string" ? data.secChFullVersionList : null,
+          secChWow64: typeof data.secChWow64 === "string" ? data.secChWow64 : null,
+          secChFormFactors: typeof data.secChFormFactors === "string" ? data.secChFormFactors : null,
+          acceptLanguage: typeof data.acceptLanguage === "string" ? data.acceptLanguage : null,
+          secFetchDest: typeof data.secFetchDest === "string" ? data.secFetchDest : null
+        });
+      })
+      .catch(function() {
+        clearTimeout(timer);
+        resolve({ ok: false, ua: null, secChUa: null, secChPlatform: null, secChMobile: null, acceptLanguage: null });
+      });
+  });
+}
+
+function collectWorkerRealmAsync(echoUrl, done) {
   var nav = self.navigator || {};
   var tz = null;
   var locale = null;
@@ -443,6 +671,28 @@ function collectWorkerRealmAsync(done) {
   var offset = null;
   try {
     offset = -new Date().getTimezoneOffset();
+  } catch (e) {}
+
+  var temporalTz = null;
+  var temporalOffset = null;
+  try {
+    var temporalNow = self.Temporal && self.Temporal.Now;
+    if (temporalNow && typeof temporalNow.timeZoneId === "function") {
+      temporalTz = String(temporalNow.timeZoneId() || "") || null;
+    }
+    if (temporalNow && typeof temporalNow.zonedDateTimeISO === "function") {
+      var zdt = temporalNow.zonedDateTimeISO();
+      var offStr = String((zdt && zdt.offset) || "");
+      if (offStr === "Z") {
+        temporalOffset = 0;
+      } else {
+        var m = /^([+-])(\\d{2}):(\\d{2})/.exec(offStr);
+        if (m) {
+          var sign = m[1] === "-" ? -1 : 1;
+          temporalOffset = sign * (Number(m[2]) * 60 + Number(m[3]));
+        }
+      }
+    }
   } catch (e) {}
 
   var webgl = {
@@ -474,113 +724,188 @@ function collectWorkerRealmAsync(done) {
     supported: true,
     userAgent: typeof nav.userAgent === "string" ? nav.userAgent : null,
     platform: typeof nav.platform === "string" ? nav.platform : null,
+    oscpu: typeof nav.oscpu === "string" ? nav.oscpu : null,
     hardwareConcurrency: typeof nav.hardwareConcurrency === "number" ? nav.hardwareConcurrency : null,
     deviceMemory: typeof nav.deviceMemory === "number" ? nav.deviceMemory : null,
     languages: Array.isArray(nav.languages) ? Array.prototype.slice.call(nav.languages).map(String) : [],
     language: typeof nav.language === "string" ? nav.language : null,
     timezone: tz,
     timezoneOffsetMinutes: offset,
+    temporalTimeZone: temporalTz,
+    temporalOffsetMinutes: temporalOffset,
+    screen: null,
     locale: locale,
     webgl: webgl,
     webdriver: typeof nav.webdriver === "boolean" ? nav.webdriver : null,
     hasWebdriverProp: "webdriver" in nav,
-    userAgentData: null
+    userAgentData: null,
+    httpEcho: null,
+    workerIntegrity: collectWorkerIntegrity()
   };
 
+  var echoPromise = collectWorkerHttpEcho(echoUrl);
   var uaData = nav.userAgentData;
-  if (!uaData) {
-    done(base);
-    return;
-  }
+  var uaPromise = new Promise(function(resolve) {
+    if (!uaData) {
+      resolve(null);
+      return;
+    }
 
-  var mapBrands = function(list) {
-    if (!Array.isArray(list)) return [];
-    return list.map(function(b) {
-      return { brand: String(b && b.brand || ""), version: String(b && b.version || "") };
-    });
-  };
+    var mapBrands = function(list) {
+      if (!Array.isArray(list)) return [];
+      return list.map(function(b) {
+        return { brand: String(b && b.brand || ""), version: String(b && b.version || "") };
+      });
+    };
 
-  var baseBrands = mapBrands(uaData.brands);
-  var uaSnap = {
-    supported: true,
-    brands: baseBrands,
-    mobile: typeof uaData.mobile === "boolean" ? uaData.mobile : null,
-    platform: typeof uaData.platform === "string" ? uaData.platform : null,
-    platformVersion: null,
-    architecture: null,
-    bitness: null,
-    model: null,
-    uaFullVersion: null,
-    fullVersionList: [],
-    allHighEntropyEmpty: false
-  };
+    var baseBrands = mapBrands(uaData.brands);
+    var uaSnap = {
+      supported: true,
+      brands: baseBrands,
+      mobile: typeof uaData.mobile === "boolean" ? uaData.mobile : null,
+      platform: typeof uaData.platform === "string" ? uaData.platform : null,
+      platformVersion: null,
+      architecture: null,
+      bitness: null,
+      model: null,
+      uaFullVersion: null,
+      fullVersionList: [],
+      allHighEntropyEmpty: false
+    };
 
-  if (typeof uaData.getHighEntropyValues !== "function") {
-    base.userAgentData = uaSnap;
-    done(base);
-    return;
-  }
+    if (typeof uaData.getHighEntropyValues !== "function") {
+      resolve(uaSnap);
+      return;
+    }
 
-  var finished = false;
-  var finish = function() {
-    if (finished) return;
-    finished = true;
-    clearTimeout(heTimer);
-    base.userAgentData = uaSnap;
-    done(base);
-  };
+    var finished = false;
+    var finish = function() {
+      if (finished) return;
+      finished = true;
+      clearTimeout(heTimer);
+      resolve(uaSnap);
+    };
 
-  var heTimer = setTimeout(finish, 1500);
+    var heTimer = setTimeout(finish, 1500);
 
-  try {
-    uaData.getHighEntropyValues([
-      "architecture",
-      "bitness",
-      "model",
-      "platformVersion",
-      "fullVersionList"
-    ]).then(function(high) {
-      if (high && typeof high === "object") {
-        if (Array.isArray(high.brands)) uaSnap.brands = mapBrands(high.brands);
-        if (typeof high.platform === "string") uaSnap.platform = high.platform;
-        uaSnap.platformVersion = typeof high.platformVersion === "string" ? high.platformVersion : null;
-        uaSnap.architecture = typeof high.architecture === "string" ? high.architecture : null;
-        uaSnap.bitness = typeof high.bitness === "string" ? high.bitness : null;
-        uaSnap.model = typeof high.model === "string" ? high.model : null;
-        uaSnap.uaFullVersion = typeof high.uaFullVersion === "string" ? high.uaFullVersion : null;
-        uaSnap.fullVersionList = mapBrands(high.fullVersionList);
-        uaSnap.allHighEntropyEmpty = (
-          uaSnap.architecture === "" &&
-          uaSnap.model === "" &&
-          uaSnap.platformVersion === "" &&
-          uaSnap.bitness === "" &&
-          uaSnap.fullVersionList.length === 0
-        );
-      }
+    try {
+      uaData.getHighEntropyValues([
+        "architecture",
+        "bitness",
+        "model",
+        "platformVersion",
+        "fullVersionList"
+      ]).then(function(high) {
+        if (high && typeof high === "object") {
+          if (Array.isArray(high.brands)) uaSnap.brands = mapBrands(high.brands);
+          if (typeof high.platform === "string") uaSnap.platform = high.platform;
+          uaSnap.platformVersion = typeof high.platformVersion === "string" ? high.platformVersion : null;
+          uaSnap.architecture = typeof high.architecture === "string" ? high.architecture : null;
+          uaSnap.bitness = typeof high.bitness === "string" ? high.bitness : null;
+          uaSnap.model = typeof high.model === "string" ? high.model : null;
+          uaSnap.uaFullVersion = typeof high.uaFullVersion === "string" ? high.uaFullVersion : null;
+          uaSnap.fullVersionList = mapBrands(high.fullVersionList);
+          uaSnap.allHighEntropyEmpty = (
+            uaSnap.architecture === "" &&
+            uaSnap.model === "" &&
+            uaSnap.platformVersion === "" &&
+            uaSnap.bitness === "" &&
+            uaSnap.fullVersionList.length === 0
+          );
+        }
+        finish();
+      }, finish);
+    } catch (e) {
       finish();
-    }, finish);
-  } catch (e) {
-    finish();
-  }
+    }
+  });
+
+  Promise.all([uaPromise, echoPromise]).then(function(res) {
+    base.userAgentData = res[0];
+    base.httpEcho = res[1];
+    done(base);
+  });
 }
 
 if (typeof self.onconnect !== "undefined" && typeof self.postMessage !== "function") {
   self.onconnect = function(e) {
     var port = e.ports[0];
-    collectWorkerRealmAsync(function(result) {
-      port.postMessage(result);
-    });
+    var started = false;
+    port.onmessage = function(me) {
+      if (started) return;
+      started = true;
+      var url = me && me.data && me.data.echoUrl ? me.data.echoUrl : null;
+      collectWorkerRealmAsync(url, function(result) {
+        port.postMessage(result);
+      });
+    };
+    port.start();
   };
 } else if (typeof self.postMessage === "function") {
-  collectWorkerRealmAsync(function(result) {
-    self.postMessage(result);
-  });
+  self.onmessage = function(me) {
+    var data = me && me.data ? me.data : {};
+    var url = data.echoUrl || null;
+    var nestedScript = data.nestedScript || null;
+    var runNested = function(cb) {
+      if (!nestedScript || typeof Worker !== "function" || typeof Blob !== "function") {
+        cb(null);
+        return;
+      }
+      var nUrl = null;
+      var nw = null;
+      var doneNested = false;
+      var finishN = function(val) {
+        if (doneNested) return;
+        doneNested = true;
+        clearTimeout(nt);
+        try { if (nw) nw.terminate(); } catch (e) {}
+        try { if (nUrl) URL.revokeObjectURL(nUrl); } catch (e) {}
+        cb(val);
+      };
+      var nt = setTimeout(function() {
+        finishN({ supported: false, error: "Таймаут NestedWorker (2500 мс)." });
+      }, 2500);
+      try {
+        nUrl = URL.createObjectURL(new Blob([nestedScript], { type: "application/javascript" }));
+        nw = new Worker(nUrl);
+        nw.onmessage = function(ev) {
+          var payload = ev && ev.data && ev.data.main ? ev.data.main : ev.data;
+          finishN(payload);
+        };
+        nw.onerror = function(ev) {
+          finishN({ supported: false, error: (ev && ev.message) || "Помилка NestedWorker." });
+        };
+        nw.postMessage({ echoUrl: url });
+      } catch (e) {
+        finishN({ supported: false, error: String(e) });
+      }
+    };
+
+    if (nestedScript) {
+      var gotMain = null;
+      var gotNested = undefined;
+      var tryPost = function() {
+        if (gotMain && gotNested !== undefined) {
+          self.postMessage({ main: gotMain, nested: gotNested });
+        }
+      };
+      collectWorkerRealmAsync(url, function(res) { gotMain = res; tryPost(); });
+      runNested(function(nRes) { gotNested = nRes; tryPost(); });
+    } else {
+      collectWorkerRealmAsync(url, function(result) {
+        self.postMessage(result);
+      });
+    }
+  };
 }
 `;
 
-async function collectWorkerRealmSnapshot(): Promise<RealmSnapshot> {
+async function collectWorkerRealmSnapshot(): Promise<{
+  worker: RealmSnapshot;
+  nestedWorker?: RealmSnapshot;
+}> {
   if (typeof Worker === "undefined") {
-    return emptyRealmSnapshot("Web Worker не підтримується.");
+    return { worker: emptyRealmSnapshot("Web Worker не підтримується.") };
   }
 
   let blobUrl: string | null = null;
@@ -591,39 +916,112 @@ async function collectWorkerRealmSnapshot(): Promise<RealmSnapshot> {
     blobUrl = URL.createObjectURL(blob);
     worker = new Worker(blobUrl);
 
-    return await new Promise<RealmSnapshot>((resolve) => {
+    return await new Promise<{ worker: RealmSnapshot; nestedWorker?: RealmSnapshot }>((resolve) => {
       const timer = setTimeout(() => {
-        resolve(emptyRealmSnapshot("Таймаут Web Worker (3500 мс)."));
-      }, 3500);
+        resolve({ worker: emptyRealmSnapshot("Таймаут Web Worker (4000 мс).") });
+      }, 4000);
 
       if (!worker) {
         clearTimeout(timer);
-        resolve(emptyRealmSnapshot("Worker не ініціалізовано."));
+        resolve({ worker: emptyRealmSnapshot("Worker не ініціалізовано.") });
         return;
       }
 
       worker.onmessage = (event) => {
         clearTimeout(timer);
-        resolve(
-          (event.data as RealmSnapshot) ??
+        const raw = event.data as
+          | { main?: RealmSnapshot; nested?: RealmSnapshot | null }
+          | RealmSnapshot
+          | null;
+        if (raw && typeof raw === "object" && "main" in raw && raw.main) {
+          resolve({
+            worker: raw.main,
+            nestedWorker: raw.nested ?? undefined,
+          });
+          return;
+        }
+        resolve({
+          worker:
+            (raw as RealmSnapshot | null) ??
             emptyRealmSnapshot("Порожня відповідь Worker."),
-        );
+        });
       };
 
       worker.onerror = (event) => {
         clearTimeout(timer);
-        resolve(
-          emptyRealmSnapshot(
+        resolve({
+          worker: emptyRealmSnapshot(
             event.message || "Помилка виконання Web Worker.",
           ),
+        });
+      };
+
+      worker.postMessage({
+        echoUrl:
+          typeof window !== "undefined"
+            ? `${window.location.origin}/api/network/worker-echo`
+            : null,
+        nestedScript: WORKER_SCRIPT,
+      });
+    });
+  } catch (error) {
+    return {
+      worker: emptyRealmSnapshot(
+        error instanceof Error
+          ? `Web Worker заблоковано: ${error.message}`
+          : "Web Worker заблоковано.",
+      ),
+    };
+  } finally {
+    try {
+      worker?.terminate();
+    } catch {
+      // ignore
+    }
+    if (blobUrl) {
+      URL.revokeObjectURL(blobUrl);
+    }
+  }
+}
+
+async function collectModuleWorkerRealmSnapshot(): Promise<RealmSnapshot> {
+  if (typeof Worker === "undefined") {
+    return emptyRealmSnapshot("Module Worker не підтримується.");
+  }
+
+  let blobUrl: string | null = null;
+  let worker: Worker | null = null;
+  try {
+    const blob = new Blob([WORKER_SCRIPT], { type: "text/javascript" });
+    blobUrl = URL.createObjectURL(blob);
+    worker = new Worker(blobUrl, { type: "module" });
+
+    return await new Promise<RealmSnapshot>((resolve) => {
+      const timer = setTimeout(() => {
+        resolve(emptyRealmSnapshot("Таймаут Module Worker (2500 мс)."));
+      }, 2500);
+
+      worker!.onmessage = (event) => {
+        clearTimeout(timer);
+        resolve(
+          (event.data as RealmSnapshot | null) ??
+            emptyRealmSnapshot("Порожня відповідь Module Worker."),
         );
       };
+      worker!.onerror = (event) => {
+        clearTimeout(timer);
+        resolve(emptyRealmSnapshot(event.message || "Помилка виконання Module Worker."));
+      };
+      worker!.postMessage({
+        echoUrl:
+          typeof window !== "undefined"
+            ? `${window.location.origin}/api/network/worker-echo`
+            : null,
+      });
     });
   } catch (error) {
     return emptyRealmSnapshot(
-      error instanceof Error
-        ? `Web Worker заблоковано: ${error.message}`
-        : "Web Worker заблоковано.",
+      error instanceof Error ? `Module Worker недоступний: ${error.message}` : "Module Worker недоступний.",
     );
   } finally {
     try {
@@ -674,6 +1072,12 @@ async function collectSharedWorkerRealmSnapshot(): Promise<RealmSnapshot> {
       };
 
       port.start();
+      port.postMessage({
+        echoUrl:
+          typeof window !== "undefined"
+            ? `${window.location.origin}/api/network/worker-echo`
+            : null,
+      });
     });
   } catch (error) {
     return emptyRealmSnapshot(
@@ -828,13 +1232,13 @@ function checkObjectCreateToString(fn: unknown): {
   }
 }
 
-function checkReflectOwnKeys(fn: unknown): boolean | null {
+function checkReflectOwnKeys(fn: unknown, isConstructor = false): boolean | null {
   if (typeof fn !== "function" || typeof Reflect === "undefined") {
     return null;
   }
   try {
     const keys = Reflect.ownKeys(fn).map(String).sort().join(",");
-    return keys === "length,name";
+    return keys === (isConstructor ? "length,name,prototype" : "length,name");
   } catch {
     return null;
   }
@@ -847,6 +1251,7 @@ async function inspectNativeCallable(
   checkReceiver: boolean,
   cleanFnToString: ((this: unknown) => string) | null,
   issues: string[],
+  isConstructor = false,
 ): Promise<CallableInspection> {
   const mainStr = safeFnToString(Function.prototype.toString, fn);
   const toStringNative = NATIVE_FN_REGEX.test(mainStr);
@@ -866,9 +1271,12 @@ async function inspectNativeCallable(
     issues.push("Власна властивість toString (маскування Proxy/wrapper)");
   }
 
-  const hasOwnPrototype = Object.prototype.hasOwnProperty.call(fn, "prototype");
+  const hasOwnPrototypeRaw = Object.prototype.hasOwnProperty.call(fn, "prototype");
+  const hasOwnPrototype = isConstructor ? false : hasOwnPrototypeRaw;
   if (hasOwnPrototype) {
     issues.push("Має власний prototype (ознака звичайної JS-функції)");
+  } else if (isConstructor && !hasOwnPrototypeRaw) {
+    issues.push("Конструктор втратив власний prototype");
   }
 
   const actualName = typeof fn.name === "string" ? fn.name : null;
@@ -883,6 +1291,24 @@ async function inspectNativeCallable(
     issues.push(
       `Невірне length (${actualLength}, очікувалось ${expectedLength})`,
     );
+  }
+
+  const checkMetaDesc = (propName: "name" | "length"): boolean | null => {
+    try {
+      const d = Object.getOwnPropertyDescriptor(fn, propName);
+      if (!d) return false;
+      return d.configurable === true && d.writable === false && d.enumerable === false;
+    } catch {
+      return null;
+    }
+  };
+  const nameDescriptorValid = checkMetaDesc("name");
+  if (nameDescriptorValid === false) {
+    issues.push("Нетиповий дескриптор fn.name (очікувалось configurable,!writable,!enumerable)");
+  }
+  const lengthDescriptorValid = checkMetaDesc("length");
+  if (lengthDescriptorValid === false) {
+    issues.push("Нетиповий дескриптор fn.length (очікувалось configurable,!writable,!enumerable)");
   }
 
   const cyclicProtoCaught = checkCyclicProto(fn);
@@ -900,9 +1326,13 @@ async function inspectNativeCallable(
     );
   }
 
-  const reflectOwnKeysValid = checkReflectOwnKeys(fn);
+  const reflectOwnKeysValid = checkReflectOwnKeys(fn, isConstructor);
   if (reflectOwnKeysValid === false) {
-    issues.push("Reflect.ownKeys(fn) відрізняється від [length, name]");
+    issues.push(
+      isConstructor
+        ? "Reflect.ownKeys(fn) відрізняється від [length, name, prototype]"
+        : "Reflect.ownKeys(fn) відрізняється від [length, name]",
+    );
   }
 
   const receiverRes = await checkIllegalReceiverAndStack(fn, checkReceiver);
@@ -924,6 +1354,8 @@ async function inspectNativeCallable(
     actualName,
     lengthValid,
     actualLength,
+    nameDescriptorValid,
+    lengthDescriptorValid,
     illegalReceiverThrowsTypeError: receiverRes.throwsTypeError,
     cyclicProtoCaught,
     objectCreateToStringThrows: objectCreateRes.throwsTypeError,
@@ -1020,6 +1452,7 @@ async function inspectMethod(
   expectedLength: number,
   cleanFnToString: ((this: unknown) => string) | null,
   checkReceiver = true,
+  isConstructor = false,
 ): Promise<ApiIntegrityEntry> {
   const target = `${surfaceName}.${methodName}`;
   const issues: string[] = [];
@@ -1071,6 +1504,7 @@ async function inspectMethod(
     checkReceiver,
     cleanFnToString,
     issues,
+    isConstructor,
   );
 
   return {
@@ -1085,6 +1519,154 @@ async function inspectMethod(
   };
 }
 
+async function collectServiceWorkerRealmSnapshot(): Promise<RealmSnapshot> {
+  if (typeof window === "undefined" || !window.isSecureContext) {
+    return emptyRealmSnapshot("ServiceWorker доступний лише в Secure Context (HTTPS/localhost).");
+  }
+  if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) {
+    return emptyRealmSnapshot("ServiceWorker не підтримується в цьому браузері.");
+  }
+
+  let reg: ServiceWorkerRegistration | null = null;
+  try {
+    reg = await Promise.race([
+      navigator.serviceWorker.register("/sw-probe.js", {
+        scope: "/sw-probe-scope/",
+        updateViaCache: "none",
+      }),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000)),
+    ]);
+    if (!reg) {
+      return emptyRealmSnapshot("Таймаут реєстрації ServiceWorker (3000 мс).");
+    }
+
+    const sw = reg.active ?? reg.waiting ?? reg.installing;
+    if (!sw) {
+      return emptyRealmSnapshot("ServiceWorker не перейшов у робочий стан.");
+    }
+
+    if (
+      sw.state === "parsed" ||
+      sw.state === "installing" ||
+      sw.state === "installed" ||
+      sw.state === "activating"
+    ) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 2000);
+        const onState = () => {
+          if (sw.state === "activated" || sw.state === "redundant") {
+            clearTimeout(timer);
+            sw.removeEventListener("statechange", onState);
+            resolve();
+          }
+        };
+        sw.addEventListener("statechange", onState);
+      });
+    }
+
+    const activeSw = reg.active ?? reg.waiting ?? sw;
+    if (activeSw.state === "redundant") {
+      return emptyRealmSnapshot("ServiceWorker став redundant.");
+    }
+
+    return await new Promise<RealmSnapshot>((resolve) => {
+      const channel = new MessageChannel();
+      const timer = setTimeout(() => {
+        channel.port1.close();
+        resolve(emptyRealmSnapshot("Таймаут відповіді ServiceWorker (3000 мс)."));
+      }, 3000);
+
+      channel.port1.onmessage = (event) => {
+        clearTimeout(timer);
+        channel.port1.close();
+        resolve(
+          (event.data as RealmSnapshot) ??
+            emptyRealmSnapshot("Порожня відповідь ServiceWorker."),
+        );
+      };
+
+      activeSw.postMessage({ type: "probe" }, [channel.port2]);
+    });
+  } catch (error) {
+    return emptyRealmSnapshot(
+      error instanceof Error
+        ? `ServiceWorker недоступний: ${error.message}`
+        : "ServiceWorker недоступний.",
+    );
+  } finally {
+    try {
+      await reg?.unregister();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function collectWorkerUaDataSnapshot(
+  nav: NavigatorWithExtra | null,
+): Promise<WorkerUaDataSnapshot | null> {
+  const uaData = nav?.userAgentData;
+  if (!uaData) return null;
+
+  const mapBrands = (list: Array<{ brand: string; version: string }> | undefined) =>
+    Array.isArray(list)
+      ? list.map((b) => ({ brand: String(b.brand), version: String(b.version) }))
+      : [];
+
+  const snap: WorkerUaDataSnapshot = {
+    supported: true,
+    brands: mapBrands(uaData.brands),
+    mobile: typeof uaData.mobile === "boolean" ? uaData.mobile : null,
+    platform: typeof uaData.platform === "string" ? uaData.platform : null,
+    platformVersion: null,
+    architecture: null,
+    bitness: null,
+    model: null,
+    uaFullVersion: null,
+    fullVersionList: [],
+    allHighEntropyEmpty: false,
+  };
+
+  if (typeof uaData.getHighEntropyValues !== "function") {
+    return snap;
+  }
+
+  try {
+    const high = await Promise.race([
+      uaData.getHighEntropyValues([
+        "architecture",
+        "bitness",
+        "model",
+        "platformVersion",
+        "fullVersionList",
+      ]),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+    ]);
+    if (high && typeof high === "object") {
+      if (Array.isArray(high.brands)) snap.brands = mapBrands(high.brands);
+      if (typeof high.platform === "string") snap.platform = high.platform;
+      snap.platformVersion =
+        typeof high.platformVersion === "string" ? high.platformVersion : null;
+      snap.architecture =
+        typeof high.architecture === "string" ? high.architecture : null;
+      snap.bitness = typeof high.bitness === "string" ? high.bitness : null;
+      snap.model = typeof high.model === "string" ? high.model : null;
+      snap.uaFullVersion =
+        typeof high.uaFullVersion === "string" ? high.uaFullVersion : null;
+      snap.fullVersionList = mapBrands(high.fullVersionList);
+      snap.allHighEntropyEmpty =
+        snap.architecture === "" &&
+        snap.model === "" &&
+        snap.platformVersion === "" &&
+        snap.bitness === "" &&
+        snap.fullVersionList.length === 0;
+    }
+  } catch {
+    // keep base snap
+  }
+  return snap;
+}
+
 async function collectPrototypeTamper(
   iframeFnToString: ((this: unknown) => string) | null,
   behemothFnToString: ((this: unknown) => string) | null,
@@ -1092,12 +1674,17 @@ async function collectPrototypeTamper(
 ): Promise<PrototypeTamperPayload> {
   const fnToString = Function.prototype.toString;
   const selfStr = safeFnToString(fnToString, fnToString);
+  const fnToStringCyclicOk = checkCyclicProto(fnToString) !== false;
+  const fnToStringObjCreate = checkObjectCreateToString(fnToString);
   const fnToStringHealthy =
     NATIVE_FN_REGEX.test(selfStr) &&
     fnToString.name === "toString" &&
     fnToString.length === 0 &&
     !Object.prototype.hasOwnProperty.call(fnToString, "toString") &&
-    !Object.prototype.hasOwnProperty.call(fnToString, "prototype");
+    !Object.prototype.hasOwnProperty.call(fnToString, "prototype") &&
+    fnToStringCyclicOk &&
+    fnToStringObjCreate.throwsTypeError !== false &&
+    fnToStringObjCreate.v8FrameOk !== false;
 
   const cleanFnToString = behemothFnToString ?? iframeFnToString;
 
@@ -1212,6 +1799,14 @@ async function collectPrototypeTamper(
         "HTMLCanvasElement.prototype",
         canvasEl,
         HTMLCanvasElement.prototype,
+        "toBlob",
+        1,
+        cleanFnToString,
+      ),
+      inspectMethod(
+        "HTMLCanvasElement.prototype",
+        canvasEl,
+        HTMLCanvasElement.prototype,
         "getContext",
         1,
         cleanFnToString,
@@ -1235,6 +1830,14 @@ async function collectPrototypeTamper(
         CanvasRenderingContext2D.prototype,
         "measureText",
         1,
+        cleanFnToString,
+      ),
+      inspectMethod(
+        "CanvasRenderingContext2D.prototype",
+        null,
+        CanvasRenderingContext2D.prototype,
+        "isPointInStroke",
+        2,
         cleanFnToString,
       ),
     );
@@ -1266,6 +1869,14 @@ async function collectPrototypeTamper(
         0,
         cleanFnToString,
       ),
+      inspectMethod(
+        "WebGLRenderingContext.prototype",
+        null,
+        WebGLRenderingContext.prototype,
+        "readPixels",
+        7,
+        cleanFnToString,
+      ),
     );
   }
 
@@ -1279,6 +1890,30 @@ async function collectPrototypeTamper(
         1,
         cleanFnToString,
       ),
+      inspectMethod(
+        "WebGL2RenderingContext.prototype",
+        null,
+        WebGL2RenderingContext.prototype,
+        "getExtension",
+        1,
+        cleanFnToString,
+      ),
+      inspectMethod(
+        "WebGL2RenderingContext.prototype",
+        null,
+        WebGL2RenderingContext.prototype,
+        "getSupportedExtensions",
+        0,
+        cleanFnToString,
+      ),
+      inspectMethod(
+        "WebGL2RenderingContext.prototype",
+        null,
+        WebGL2RenderingContext.prototype,
+        "readPixels",
+        7,
+        cleanFnToString,
+      ),
     );
   }
 
@@ -1290,6 +1925,14 @@ async function collectPrototypeTamper(
         OffscreenCanvas.prototype,
         "getContext",
         1,
+        cleanFnToString,
+      ),
+      inspectMethod(
+        "OffscreenCanvas.prototype",
+        null,
+        OffscreenCanvas.prototype,
+        "convertToBlob",
+        0,
         cleanFnToString,
       ),
     );
@@ -1316,13 +1959,21 @@ async function collectPrototypeTamper(
     );
   }
 
-  if (typeof Range !== "undefined") {
+  if (typeof Range !== "undefined" && Range.prototype) {
     tasks.push(
       inspectMethod(
         "Range.prototype",
         null,
         Range.prototype,
         "getBoundingClientRect",
+        0,
+        cleanFnToString,
+      ),
+      inspectMethod(
+        "Range.prototype",
+        null,
+        Range.prototype,
+        "getClientRects",
         0,
         cleanFnToString,
       ),
@@ -1373,6 +2024,22 @@ async function collectPrototypeTamper(
       cleanFnToString,
     ),
     inspectMethod(
+      "Date.prototype",
+      null,
+      Date.prototype,
+      "toString",
+      0,
+      cleanFnToString,
+    ),
+    inspectMethod(
+      "Date.prototype",
+      null,
+      Date.prototype,
+      "toLocaleString",
+      0,
+      cleanFnToString,
+    ),
+    inspectMethod(
       "Intl.DateTimeFormat.prototype",
       null,
       Intl.DateTimeFormat.prototype,
@@ -1380,7 +2047,103 @@ async function collectPrototypeTamper(
       0,
       cleanFnToString,
     ),
+    inspectMethod(
+      "Intl.NumberFormat.prototype",
+      null,
+      Intl.NumberFormat.prototype,
+      "resolvedOptions",
+      0,
+      cleanFnToString,
+    ),
   );
+
+  if (typeof RTCPeerConnection !== "undefined") {
+    tasks.push(
+      inspectMethod(
+        "RTCPeerConnection.prototype",
+        null,
+        RTCPeerConnection.prototype,
+        "createOffer",
+        0,
+        cleanFnToString,
+      ),
+      inspectMethod(
+        "RTCPeerConnection.prototype",
+        null,
+        RTCPeerConnection.prototype,
+        "setLocalDescription",
+        0,
+        cleanFnToString,
+      ),
+    );
+  }
+
+  if (typeof MediaDevices !== "undefined") {
+    tasks.push(
+      inspectMethod(
+        "MediaDevices.prototype",
+        typeof navigator !== "undefined" ? navigator.mediaDevices : null,
+        MediaDevices.prototype,
+        "enumerateDevices",
+        0,
+        cleanFnToString,
+      ),
+    );
+  }
+
+  if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    tasks.push(
+      inspectMethod(
+        "window",
+        window,
+        window,
+        "matchMedia",
+        1,
+        cleanFnToString,
+      ),
+    );
+  }
+
+  const uaDataCtor = (globalThis as unknown as { NavigatorUAData?: { prototype?: object } })
+    .NavigatorUAData;
+  if (uaDataCtor?.prototype) {
+    tasks.push(
+      inspectMethod(
+        "NavigatorUAData.prototype",
+        (navigator as NavigatorWithExtra).userAgentData ?? null,
+        uaDataCtor.prototype,
+        "getHighEntropyValues",
+        1,
+        cleanFnToString,
+      ),
+    );
+  }
+
+  if (typeof SVGTextContentElement !== "undefined") {
+    tasks.push(
+      inspectMethod(
+        "SVGTextContentElement.prototype",
+        null,
+        SVGTextContentElement.prototype,
+        "getComputedTextLength",
+        0,
+        cleanFnToString,
+      ),
+    );
+  }
+
+  if (typeof SVGGraphicsElement !== "undefined") {
+    tasks.push(
+      inspectMethod(
+        "SVGGraphicsElement.prototype",
+        null,
+        SVGGraphicsElement.prototype,
+        "getBBox",
+        0,
+        cleanFnToString,
+      ),
+    );
+  }
 
   if (typeof Permissions !== "undefined") {
     tasks.push(
@@ -1425,6 +2188,163 @@ async function collectPrototypeTamper(
     inspectMethod("Math", Math, Math, "acos", 1, cleanFnToString, false),
     inspectMethod("Math", Math, Math, "sinh", 1, cleanFnToString, false),
   );
+
+  const temporalGlobal = (globalThis as unknown as { Temporal?: TemporalLike }).Temporal;
+  if (temporalGlobal?.Now) {
+    if (typeof temporalGlobal.Now.timeZoneId === "function") {
+      tasks.push(
+        inspectMethod(
+          "Temporal.Now",
+          temporalGlobal.Now,
+          temporalGlobal.Now,
+          "timeZoneId",
+          0,
+          cleanFnToString,
+          false,
+        ),
+      );
+    }
+    if (typeof temporalGlobal.Now.zonedDateTimeISO === "function") {
+      tasks.push(
+        inspectMethod(
+          "Temporal.Now",
+          temporalGlobal.Now,
+          temporalGlobal.Now,
+          "zonedDateTimeISO",
+          0,
+          cleanFnToString,
+          false,
+        ),
+      );
+    }
+  }
+
+  if (typeof window !== "undefined") {
+    if (typeof Worker !== "undefined") {
+      tasks.push(inspectMethod("window", window, window, "Worker", 1, cleanFnToString, false, true));
+    }
+    if (typeof SharedWorker !== "undefined") {
+      tasks.push(inspectMethod("window", window, window, "SharedWorker", 1, cleanFnToString, false, true));
+    }
+  }
+
+  const gpuCtor = (globalThis as unknown as { GPU?: { prototype?: object }; GPUAdapter?: { prototype?: object } });
+  if (gpuCtor.GPU?.prototype) {
+    tasks.push(
+      inspectMethod(
+        "GPU.prototype",
+        null,
+        gpuCtor.GPU.prototype,
+        "requestAdapter",
+        0,
+        cleanFnToString,
+      ),
+    );
+  }
+  if (gpuCtor.GPUAdapter?.prototype) {
+    tasks.push(
+      inspectMethod(
+        "GPUAdapter.prototype",
+        null,
+        gpuCtor.GPUAdapter.prototype,
+        "requestDevice",
+        0,
+        cleanFnToString,
+      ),
+    );
+  }
+  if (typeof PointerEvent !== "undefined" && PointerEvent.prototype) {
+    tasks.push(
+      inspectMethod(
+        "PointerEvent.prototype",
+        null,
+        PointerEvent.prototype,
+        "getCoalescedEvents",
+        0,
+        cleanFnToString,
+      ),
+    );
+  }
+  if (typeof HTMLCanvasElement !== "undefined") {
+    tasks.push(
+      inspectMethod(
+        "HTMLCanvasElement.prototype",
+        canvasEl,
+        HTMLCanvasElement.prototype,
+        "transferControlToOffscreen",
+        0,
+        cleanFnToString,
+      ),
+    );
+  }
+  if (typeof WebGLRenderingContext !== "undefined") {
+    tasks.push(
+      inspectMethod(
+        "WebGLRenderingContext.prototype",
+        null,
+        WebGLRenderingContext.prototype,
+        "getShaderPrecisionFormat",
+        2,
+        cleanFnToString,
+      ),
+    );
+  }
+
+  const videoDec = (globalThis as unknown as { VideoDecoder?: Record<string, unknown> }).VideoDecoder;
+  if (videoDec && typeof videoDec.isConfigSupported === "function") {
+    tasks.push(
+      inspectMethod(
+        "VideoDecoder",
+        null,
+        videoDec,
+        "isConfigSupported",
+        1,
+        cleanFnToString,
+        false,
+      ),
+    );
+  }
+  const videoEnc = (globalThis as unknown as { VideoEncoder?: Record<string, unknown> }).VideoEncoder;
+  if (videoEnc && typeof videoEnc.isConfigSupported === "function") {
+    tasks.push(
+      inspectMethod(
+        "VideoEncoder",
+        null,
+        videoEnc,
+        "isConfigSupported",
+        1,
+        cleanFnToString,
+        false,
+      ),
+    );
+  }
+  if (gpuCtor.GPU?.prototype && typeof (gpuCtor.GPU.prototype as { getPreferredCanvasFormat?: unknown }).getPreferredCanvasFormat === "function") {
+    tasks.push(
+      inspectMethod(
+        "GPU.prototype",
+        null,
+        gpuCtor.GPU.prototype,
+        "getPreferredCanvasFormat",
+        0,
+        cleanFnToString,
+      ),
+    );
+  }
+  const ffsProto =
+    (globalThis as unknown as { FontFaceSet?: { prototype?: object } }).FontFaceSet?.prototype ??
+    (typeof document !== "undefined" && document.fonts ? Object.getPrototypeOf(document.fonts) : null);
+  if (ffsProto && typeof (ffsProto as { check?: unknown }).check === "function") {
+    tasks.push(
+      inspectMethod(
+        "FontFaceSet.prototype",
+        typeof document !== "undefined" && document.fonts ? (document.fonts as unknown as object) : null,
+        ffsProto,
+        "check",
+        1,
+        cleanFnToString,
+      ),
+    );
+  }
 
   const entries = await Promise.all(tasks);
 
@@ -1472,6 +2392,8 @@ async function collectHighEntropyUaData(): Promise<HighEntropyUaData> {
             "model",
             "platformVersion",
             "fullVersionList",
+            "wow64",
+            "formFactors",
           ]),
           new Promise<never>((_, reject) =>
             setTimeout(
@@ -1506,6 +2428,10 @@ async function collectHighEntropyUaData(): Promise<HighEntropyUaData> {
             version: String(b.version),
           }))
         : [],
+      wow64: typeof high.wow64 === "boolean" ? high.wow64 : null,
+      formFactors: Array.isArray(high.formFactors)
+        ? high.formFactors.map(String)
+        : [],
     };
   } catch (error) {
     return {
@@ -1525,11 +2451,30 @@ async function collectHighEntropyUaData(): Promise<HighEntropyUaData> {
 }
 
 function collectIntlInfo(): IntlInfo {
+  let temporalTimeZone: string | null = null;
+  let temporalOffsetMinutes: number | null = null;
+  try {
+    const temporalObj = (globalThis as unknown as { Temporal?: TemporalLike }).Temporal;
+    if (temporalObj?.Now?.timeZoneId) {
+      temporalTimeZone = String(temporalObj.Now.timeZoneId() ?? "") || null;
+    }
+    if (temporalObj?.Now?.zonedDateTimeISO) {
+      temporalOffsetMinutes = parseTemporalOffsetMinutes(
+        temporalObj.Now.zonedDateTimeISO()?.offset,
+      );
+    }
+  } catch {
+    temporalTimeZone = null;
+    temporalOffsetMinutes = null;
+  }
+
   try {
     const opts = new Intl.DateTimeFormat().resolvedOptions();
     return {
       locale: opts.locale ?? null,
       timeZone: opts.timeZone ?? null,
+      temporalTimeZone,
+      temporalOffsetMinutes,
       calendar: opts.calendar ?? null,
       numberingSystem: opts.numberingSystem ?? null,
     };
@@ -1537,25 +2482,147 @@ function collectIntlInfo(): IntlInfo {
     return {
       locale: null,
       timeZone: null,
+      temporalTimeZone,
+      temporalOffsetMinutes,
       calendar: null,
       numberingSystem: null,
     };
   }
 }
 
+function collectNavigatorIdentity(): NavigatorIdentityInfo {
+  const nav = (
+    typeof navigator !== "undefined" ? navigator : {}
+  ) as NavigatorWithExtra;
+  return {
+    platform: typeof nav.platform === "string" ? nav.platform : "",
+    vendor: typeof nav.vendor === "string" ? nav.vendor : "",
+    productSub: typeof nav.productSub === "string" ? nav.productSub : "",
+    oscpu: typeof nav.oscpu === "string" ? nav.oscpu : null,
+    buildID: typeof nav.buildID === "string" ? nav.buildID : null,
+  };
+}
+
+function collectCrossIntl(): CrossIntlInfo {
+  const readLocale = (fn: () => string | undefined): string | null => {
+    try {
+      return fn() ?? null;
+    } catch {
+      return null;
+    }
+  };
+  return {
+    dateTimeFormat: readLocale(() => new Intl.DateTimeFormat().resolvedOptions().locale),
+    numberFormat: readLocale(() => new Intl.NumberFormat().resolvedOptions().locale),
+    collator: readLocale(() => new Intl.Collator().resolvedOptions().locale),
+    pluralRules: readLocale(() => new Intl.PluralRules().resolvedOptions().locale),
+    relativeTimeFormat: readLocale(() =>
+      typeof Intl.RelativeTimeFormat === "function"
+        ? new Intl.RelativeTimeFormat().resolvedOptions().locale
+        : undefined,
+    ),
+    listFormat: readLocale(() =>
+      typeof Intl.ListFormat === "function"
+        ? new Intl.ListFormat().resolvedOptions().locale
+        : undefined,
+    ),
+    segmenter: readLocale(() =>
+      typeof Intl.Segmenter === "function"
+        ? new Intl.Segmenter().resolvedOptions().locale
+        : undefined,
+    ),
+    durationFormat: readLocale(() => {
+      const df = (Intl as unknown as { DurationFormat?: new () => { resolvedOptions: () => { locale?: string } } }).DurationFormat;
+      return typeof df === "function" ? new df().resolvedOptions().locale : undefined;
+    }),
+  };
+}
+
+function collectIntlBuild(): IntlBuildInfo {
+  let supportedTimeZonesCount: number | null = null;
+  let hasEuropeKyiv: boolean | null = null;
+  try {
+    const fn = (Intl as unknown as { supportedValuesOf?: (key: string) => string[] }).supportedValuesOf;
+    if (typeof fn === "function") {
+      const zones = fn("timeZone");
+      supportedTimeZonesCount = zones.length;
+      hasEuropeKyiv = zones.includes("Europe/Kyiv");
+    }
+  } catch {
+    supportedTimeZonesCount = null;
+  }
+
+  let displayNameUs: string | null = null;
+  try {
+    const DisplayNamesCtor = (Intl as unknown as {
+      DisplayNames?: new (locales: string[], opts: { type: string }) => { of: (code: string) => string | undefined };
+    }).DisplayNames;
+    if (typeof DisplayNamesCtor === "function") {
+      displayNameUs = new DisplayNamesCtor(["en"], { type: "region" }).of("US") ?? null;
+    }
+  } catch {
+    displayNameUs = null;
+  }
+
+  let datePartsCount: number | null = null;
+  let timeZoneNameLong: string | null = null;
+  let dateToLocaleMatch: boolean | null = null;
+  try {
+    const sampleDate = new Date("2026-07-01T12:00:00Z");
+    const parts = new Intl.DateTimeFormat("en-US", {
+      dateStyle: "full",
+      timeStyle: "long",
+    }).formatToParts(sampleDate);
+    datePartsCount = parts.length;
+    timeZoneNameLong = parts.find((p) => p.type === "timeZoneName")?.value ?? null;
+    const expectedLocaleStr = new Intl.DateTimeFormat(undefined, {
+      year: "numeric",
+      month: "numeric",
+      day: "numeric",
+      hour: "numeric",
+      minute: "numeric",
+      second: "numeric",
+    }).format(sampleDate);
+    dateToLocaleMatch = sampleDate.toLocaleString() === expectedLocaleStr;
+  } catch {
+    datePartsCount = null;
+    dateToLocaleMatch = null;
+  }
+
+  return {
+    supportedTimeZonesCount,
+    hasEuropeKyiv,
+    displayNameUs,
+    datePartsCount,
+    timeZoneNameLong,
+    dateToLocaleMatch,
+  };
+}
+
 export async function runLieDetectionProbes(
   onStage?: (stage: string) => void,
 ): Promise<LieDetectionSubmission> {
-  onStage?.("Перевірка Main / Iframe / Behemoth / Workers, прототипів та Client Hints...");
+  onStage?.("Перевірка Main / Iframe / Behemoth / Workers / ServiceWorker, прототипів та Client Hints...");
 
   const mainSnapshot = collectMainRealmSnapshot();
   const iframeRes = collectIframeRealmSnapshot();
   const behemothRes = collectBehemothIframeSnapshot();
 
   let srcdocSharesRealm: boolean | null = null;
+  let srcdocSnapshot: RealmSnapshot | undefined;
   let prototypes: PrototypeTamperPayload;
   try {
-    srcdocSharesRealm = await collectSrcdocRealmLeak();
+    const [srcdocRes, iframeUa, behemothUa, mainHttpEcho] = await Promise.all([
+      collectSrcdocRealmLeak(),
+      collectWorkerUaDataSnapshot(iframeRes.iframeNav),
+      collectWorkerUaDataSnapshot(behemothRes.behemothNav),
+      collectMainHttpEcho(),
+    ]);
+    srcdocSharesRealm = srcdocRes.sharesRealm;
+    srcdocSnapshot = srcdocRes.snapshot;
+    mainSnapshot.httpEcho = mainHttpEcho;
+    if (iframeUa) iframeRes.snapshot.userAgentData = iframeUa;
+    if (behemothUa) behemothRes.snapshot.userAgentData = behemothUa;
     prototypes = await collectPrototypeTamper(
       iframeRes.iframeFnToString,
       behemothRes.behemothFnToString,
@@ -1566,26 +2633,41 @@ export async function runLieDetectionProbes(
     behemothRes.cleanup();
   }
 
-  const [workerSnapshot, sharedWorkerSnapshot, userAgentData] =
+  const [workerPair, moduleWorkerSnapshot, sharedWorkerSnapshot, serviceWorkerSnapshot, userAgentData] =
     await Promise.all([
       collectWorkerRealmSnapshot(),
+      collectModuleWorkerRealmSnapshot(),
       collectSharedWorkerRealmSnapshot(),
+      collectServiceWorkerRealmSnapshot(),
       collectHighEntropyUaData(),
     ]);
+
+  const clockOriginDriftMs =
+    typeof performance !== "undefined" && typeof performance.timeOrigin === "number"
+      ? Number((Date.now() - (performance.timeOrigin + performance.now())).toFixed(2))
+      : null;
 
   return {
     realms: {
       main: mainSnapshot,
       iframe: iframeRes.snapshot,
       behemothIframe: behemothRes.snapshot,
-      worker: workerSnapshot,
+      ...(srcdocSnapshot ? { srcdocIframe: srcdocSnapshot } : {}),
+      worker: workerPair.worker,
+      ...(workerPair.nestedWorker ? { nestedWorker: workerPair.nestedWorker } : {}),
+      moduleWorker: moduleWorkerSnapshot,
       sharedWorker: sharedWorkerSnapshot,
+      serviceWorker: serviceWorkerSnapshot,
     },
     prototypes,
     userAgentData,
     intl: collectIntlInfo(),
+    intlBuild: collectIntlBuild(),
     navigatorUserAgent: navigator.userAgent ?? "",
     navigatorLanguages: Array.from(navigator.languages ?? []),
+    navigatorIdentity: collectNavigatorIdentity(),
+    crossIntl: collectCrossIntl(),
+    clockOriginDriftMs,
     versionFeatures: detectVersionFeatures(),
   };
 }

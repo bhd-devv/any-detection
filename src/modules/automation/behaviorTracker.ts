@@ -10,7 +10,8 @@ interface PointerPoint {
 
 const MAX_POINTS = 500;
 const MAX_KEY_TIMESTAMPS = 100;
-const AUTOMATION_STACK_REGEX = /pptr:|UtilityScript\.|newHandler\.<computed>/;
+const AUTOMATION_STACK_REGEX =
+  /pptr:|UtilityScript\.|newHandler\.<computed>|chrome:\/\/remote\/|chrome:\/\/marionette\/|resource:\/\/gre\/modules\/marionette|juggler/i;
 
 export function inspectStackForLeaks(stack: string | undefined): {
   automationFrames: string[];
@@ -50,7 +51,7 @@ export function inspectStackForLeaks(stack: string | undefined): {
   };
 }
 
-function isCoordinateLeak(
+export function isCoordinateLeak(
   e: {
     pageX?: number;
     pageY?: number;
@@ -63,36 +64,38 @@ function isCoordinateLeak(
 ): boolean {
   if (typeof window === "undefined" || isTouch) return false;
   if (window.outerHeight - window.innerHeight <= 1) {
-    // Fullscreen mode legitimately aligns page and screen coordinates
+    // Fullscreen mode legitimately aligns viewport and screen coordinates
     return false;
   }
 
-  const { pageX, pageY, screenX, screenY, clientX, clientY } = e;
+  const { screenX, screenY, clientX, clientY } = e;
   if (
-    typeof pageX !== "number" ||
-    typeof pageY !== "number" ||
+    typeof clientX !== "number" ||
+    typeof clientY !== "number" ||
     typeof screenX !== "number" ||
     typeof screenY !== "number"
   ) {
     return false;
   }
-  if (!Number.isFinite(pageX) || !Number.isFinite(pageY) || !Number.isFinite(screenX) || !Number.isFinite(screenY)) {
-    return false;
-  }
-
-  // Keyboard activation (TAB + Enter/Space) produces zeroed coordinates
   if (
-    (clientX ?? 0) === 0 &&
-    (clientY ?? 0) === 0 &&
-    screenX === 0 &&
-    screenY === 0
+    !Number.isFinite(clientX) ||
+    !Number.isFinite(clientY) ||
+    !Number.isFinite(screenX) ||
+    !Number.isFinite(screenY)
   ) {
     return false;
   }
 
+  // Keyboard activation (TAB + Enter/Space) produces zeroed coordinates
+  if (clientX === 0 && clientY === 0 && screenX === 0 && screenY === 0) {
+    return false;
+  }
+
+  // Порівнюємо clientX/Y (viewport) зі screenX/Y: pageY зростає при скролі й може
+  // випадково зрівнятися зі screenY у реальному браузері.
   return (
-    Math.round(pageX) === Math.round(screenX) &&
-    Math.round(pageY) === Math.round(screenY)
+    Math.round(clientX) === Math.round(screenX) &&
+    Math.round(clientY) === Math.round(screenY)
   );
 }
 
@@ -108,6 +111,17 @@ export class BehaviorTracker {
   private startedAt = 0;
   private points: PointerPoint[] = [];
   private keyTimestamps: number[] = [];
+  private activeKeyDown = new Map<string, number>();
+  private keyDwells: number[] = [];
+  private movementZeroCount = 0;
+  private movementTotalCount = 0;
+  private coalescedMovesTotal = 0;
+  private coalescedMultiCount = 0;
+  private coalescedZeroCount = 0;
+  private maxCoalescedLen = 0;
+  private pointerDownCount = 0;
+  private pointerDownZeroPressureCount = 0;
+  private maxEventTimeDriftMs: number | null = null;
   private untrustedEventCount = 0;
   private totalEventsObserved = 0;
   private touchEventsCount = 0;
@@ -115,6 +129,7 @@ export class BehaviorTracker {
   private coordLeakCount = 0;
   private clickCoordLeak = false;
   private clickWithoutMouseMove = false;
+  private clickDocumentHasFocus: boolean | null = null;
   private clickStackLeaks: string[] = [];
   private clickBareStackFiles: string[] = [];
   private attached = false;
@@ -131,6 +146,41 @@ export class BehaviorTracker {
     if (isTouch) this.touchEventsCount += 1;
     if (isCoordinateLeak(e, isTouch)) {
       this.coordLeakCount += 1;
+    }
+
+    if (
+      !isTouch &&
+      typeof e.movementX === "number" &&
+      typeof e.movementY === "number"
+    ) {
+      this.movementTotalCount += 1;
+      if (e.movementX === 0 && e.movementY === 0) {
+        this.movementZeroCount += 1;
+      }
+    }
+
+    if (!isTouch && typeof e.getCoalescedEvents === "function") {
+      try {
+        const coalesced = e.getCoalescedEvents();
+        this.coalescedMovesTotal += 1;
+        if (coalesced.length === 0) {
+          this.coalescedZeroCount += 1;
+        } else if (coalesced.length > 1) {
+          this.coalescedMultiCount += 1;
+        }
+        if (coalesced.length > this.maxCoalescedLen) {
+          this.maxCoalescedLen = coalesced.length;
+        }
+      } catch {
+        // ignore unsupported coalesced inspection
+      }
+    }
+
+    if (typeof e.timeStamp === "number" && Number.isFinite(e.timeStamp)) {
+      const drift = Math.round(Math.abs(e.timeStamp - performance.now()));
+      if (this.maxEventTimeDriftMs === null || drift > this.maxEventTimeDriftMs) {
+        this.maxEventTimeDriftMs = drift;
+      }
     }
 
     this.points.push({
@@ -151,6 +201,12 @@ export class BehaviorTracker {
     if (isCoordinateLeak(e, isTouch)) {
       this.coordLeakCount += 1;
     }
+    if (!isTouch && e.pointerType === "mouse" && typeof e.pressure === "number") {
+      this.pointerDownCount += 1;
+      if (e.pressure === 0) {
+        this.pointerDownZeroPressureCount += 1;
+      }
+    }
   };
 
   private onTouchStart = (e: TouchEvent) => {
@@ -170,9 +226,29 @@ export class BehaviorTracker {
     if (!e.isTrusted) this.untrustedEventCount += 1;
 
     // Record timing only — never record key values
-    this.keyTimestamps.push(performance.now());
+    const now = performance.now();
+    this.keyTimestamps.push(now);
     if (this.keyTimestamps.length > MAX_KEY_TIMESTAMPS) {
       this.keyTimestamps.shift();
+    }
+    if (e.code && !this.activeKeyDown.has(e.code)) {
+      this.activeKeyDown.set(e.code, now);
+    }
+  };
+
+  private onKeyUp = (e: KeyboardEvent) => {
+    if (!e.isTrusted) this.untrustedEventCount += 1;
+    if (!e.code) return;
+    const downAt = this.activeKeyDown.get(e.code);
+    if (downAt !== undefined) {
+      this.activeKeyDown.delete(e.code);
+      const dwell = performance.now() - downAt;
+      if (dwell >= 0 && dwell < 3000) {
+        this.keyDwells.push(dwell);
+        if (this.keyDwells.length > MAX_KEY_TIMESTAMPS) {
+          this.keyDwells.shift();
+        }
+      }
     }
   };
 
@@ -186,6 +262,7 @@ export class BehaviorTracker {
     window.addEventListener("touchstart", this.onTouchStart, { passive: true });
     window.addEventListener("wheel", this.onWheel, { passive: true });
     window.addEventListener("keydown", this.onKeyDown, { passive: true });
+    window.addEventListener("keyup", this.onKeyUp, { passive: true });
   }
 
   detach(): void {
@@ -197,6 +274,7 @@ export class BehaviorTracker {
     window.removeEventListener("touchstart", this.onTouchStart);
     window.removeEventListener("wheel", this.onWheel);
     window.removeEventListener("keydown", this.onKeyDown);
+    window.removeEventListener("keyup", this.onKeyUp);
   }
 
   /**
@@ -207,6 +285,17 @@ export class BehaviorTracker {
     this.startedAt = typeof performance !== "undefined" ? performance.now() : 0;
     this.points = [];
     this.keyTimestamps = [];
+    this.activeKeyDown.clear();
+    this.keyDwells = [];
+    this.movementZeroCount = 0;
+    this.movementTotalCount = 0;
+    this.coalescedMovesTotal = 0;
+    this.coalescedMultiCount = 0;
+    this.coalescedZeroCount = 0;
+    this.maxCoalescedLen = 0;
+    this.pointerDownCount = 0;
+    this.pointerDownZeroPressureCount = 0;
+    this.maxEventTimeDriftMs = null;
     this.untrustedEventCount = 0;
     this.totalEventsObserved = 0;
     this.touchEventsCount = 0;
@@ -214,6 +303,7 @@ export class BehaviorTracker {
     this.coordLeakCount = 0;
     this.clickCoordLeak = false;
     this.clickWithoutMouseMove = false;
+    this.clickDocumentHasFocus = null;
     this.clickStackLeaks = [];
     this.clickBareStackFiles = [];
     this.clickIsTrusted = null;
@@ -266,6 +356,11 @@ export class BehaviorTracker {
       this.points.length === 0 &&
       !isTouch &&
       (event.clientX !== 0 || event.clientY !== 0);
+
+    this.clickDocumentHasFocus =
+      typeof document !== "undefined" && typeof document.hasFocus === "function"
+        ? document.hasFocus()
+        : null;
 
     const stackCheck = inspectStackForLeaks(new Error("click_probe").stack);
     this.clickStackLeaks = stackCheck.automationFrames;
@@ -360,6 +455,7 @@ export class BehaviorTracker {
       }
     }
     const keyStats = meanAndStd(keyIntervals);
+    const dwellStats = meanAndStd(this.keyDwells);
 
     return {
       elapsedMs,
@@ -372,6 +468,7 @@ export class BehaviorTracker {
       coordLeakCount: this.coordLeakCount,
       clickCoordLeak: this.clickCoordLeak,
       clickWithoutMouseMove: this.clickWithoutMouseMove,
+      clickDocumentHasFocus: this.clickDocumentHasFocus,
       clickStackLeaks: this.clickStackLeaks,
       clickBareStackFiles: this.clickBareStackFiles,
       mouse: {
@@ -384,6 +481,15 @@ export class BehaviorTracker {
         speedCv,
         accelSignChanges,
         dtStdMs,
+        movementZeroCount: this.movementZeroCount,
+        movementTotalCount: this.movementTotalCount,
+        coalescedMovesTotal: this.coalescedMovesTotal,
+        coalescedMultiCount: this.coalescedMultiCount,
+        coalescedZeroCount: this.coalescedZeroCount,
+        maxCoalescedLen: this.maxCoalescedLen,
+        pointerDownCount: this.pointerDownCount,
+        pointerDownZeroPressureCount: this.pointerDownZeroPressureCount,
+        maxEventTimeDriftMs: this.maxEventTimeDriftMs,
       },
       touchEventsCount: this.touchEventsCount,
       scrollEventsCount: this.scrollEventsCount,
@@ -395,6 +501,9 @@ export class BehaviorTracker {
           keyIntervals.length > 0
             ? Number(Math.min(...keyIntervals).toFixed(2))
             : null,
+        dwellCount: this.keyDwells.length,
+        meanDwellMs: dwellStats ? Number(dwellStats.mean.toFixed(2)) : null,
+        stdDwellMs: dwellStats ? Number(dwellStats.std.toFixed(2)) : null,
       },
     };
   }

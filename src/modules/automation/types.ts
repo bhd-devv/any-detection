@@ -9,7 +9,10 @@ export interface WebDriverProbeData {
   exposeFunctionLeaks: string[];
   cdpBindingGlobals: string[];
   artifacts: string[];
+  firefoxAutomationArtifacts?: string[];
   documentAttributes: string[];
+  protoWebdriverDescValid?: boolean | null;
+  protoWebdriverIssues?: string[];
 }
 
 export interface DocumentInterceptionData {
@@ -35,10 +38,19 @@ export interface CdpProbeData {
   prepareStackTraceSkipped: boolean;
   errorNameGetterCount: number;
   extraNameLookupsDetected: boolean;
+  domElementIdGetterTriggered?: boolean;
   sourceUrlLeaks: string[];
   bareSourceUrlFiles: string[];
   documentInterception: DocumentInterceptionData;
   ipcFlooding: IpcFloodingData;
+  navTiming?: {
+    supported: boolean;
+    fetchStart: number | null;
+    responseEnd: number | null;
+    transferSize: number | null;
+    duration?: number | null;
+    anomalous: boolean;
+  };
 }
 
 export interface HeadlessEnvProbeData {
@@ -52,6 +64,30 @@ export interface HeadlessEnvProbeData {
   pluginOverflowValid: boolean | null;
   pluginSelfRefValid: boolean | null;
   pdfViewerEnabled: boolean | null;
+  pluginNames?: string[];
+  mimeTypesCount?: number;
+  mimeTypeNames?: string[];
+  mozInnerScreen?: {
+    innerScreenX: number;
+    innerScreenY: number;
+    screenX: number;
+    screenY: number;
+    outerWidth: number;
+    outerHeight: number;
+    innerWidth: number;
+    innerHeight: number;
+    documentHidden: boolean;
+  } | null;
+  rafCadence?: {
+    supported: boolean;
+    skippedHidden: boolean;
+    framesCount: number;
+    meanDtMs: number | null;
+    stdDtMs: number | null;
+    minDtMs: number | null;
+    maxDtMs: number | null;
+    subMsCount: number;
+  };
   anyPointerValues: string[];
   viewportWidth: number;
   viewportHeight: number;
@@ -66,6 +102,17 @@ export interface HeadlessEnvProbeData {
   userAgentDataMobile: boolean | null;
   userAgentDataBrands: string[];
   userAgentDataFullBrands: string[];
+  windowChromeShape?: {
+    present: boolean;
+    ownKeysCount: number;
+    hasApp: boolean;
+    hasCsi: boolean;
+    hasLoadTimes: boolean;
+    hasRuntime: boolean;
+    csiNative: boolean | null;
+    hasRuntimeOnMessage?: boolean;
+    hasRuntimeConnect?: boolean;
+  };
 }
 
 export interface PermissionsProbeData {
@@ -76,6 +123,8 @@ export interface PermissionsProbeData {
     | "denied"
     | "unsupported"
     | "error";
+  matrix?: Record<string, "granted" | "prompt" | "denied" | "type_error" | "error">;
+  invalidPermAccepted?: boolean;
   error?: string;
 }
 
@@ -92,6 +141,7 @@ export interface BehaviorProbeData {
   clickWithoutMouseMove: boolean;
   clickStackLeaks: string[];
   clickBareStackFiles: string[];
+  clickDocumentHasFocus?: boolean | null;
   mouse: {
     pointsCount: number;
     totalDistancePx: number;
@@ -102,6 +152,15 @@ export interface BehaviorProbeData {
     speedCv: number | null;
     accelSignChanges: number;
     dtStdMs: number | null;
+    movementZeroCount?: number;
+    movementTotalCount?: number;
+    coalescedMovesTotal?: number;
+    coalescedMultiCount?: number;
+    coalescedZeroCount?: number;
+    maxCoalescedLen?: number;
+    pointerDownCount?: number;
+    pointerDownZeroPressureCount?: number;
+    maxEventTimeDriftMs?: number | null;
   };
   touchEventsCount: number;
   scrollEventsCount: number;
@@ -110,6 +169,9 @@ export interface BehaviorProbeData {
     meanIntervalMs: number | null;
     stdIntervalMs: number | null;
     minIntervalMs: number | null;
+    dwellCount?: number;
+    meanDwellMs?: number | null;
+    stdDwellMs?: number | null;
   };
 }
 

@@ -21,6 +21,11 @@ type TCPFingerprint struct {
 	JA4T      string
 	OS        string
 	P0f       string
+	DFKnown      bool
+	DF           bool
+	HasECN       bool
+	HasTimestamp bool
+	TSVal        uint32
 	// Source описує походження полів: syn_exact (захоплений SYN саме цього
 	// потоку), tcp_info (сокет сервера: MSS/PMTU, без TTL), p0f.
 	Source string
@@ -35,9 +40,12 @@ type TCPSynRecord struct {
 	SrcPort     uint16
 	DstPort     uint16
 	IPVersion   int
-	TTL         int
-	DF          bool
-	Window      uint16
+	TTL          int
+	DF           bool
+	HasECN       bool
+	HasTimestamp bool
+	TSVal        uint32
+	Window       uint16
 	MSS         uint16
 	WindowScale uint8
 	Options     []uint8
@@ -56,13 +64,11 @@ const (
 type synCache struct {
 	mu     sync.RWMutex
 	byFlow map[string]*TCPSynRecord
-	byIP   map[string]*TCPSynRecord
 }
 
 func newSynCache() *synCache {
 	return &synCache{
 		byFlow: make(map[string]*TCPSynRecord),
-		byIP:   make(map[string]*TCPSynRecord),
 	}
 }
 
@@ -93,7 +99,6 @@ func (c *synCache) Put(rec *TCPSynRecord) {
 	}
 	flowKey := fmt.Sprintf("%s:%d", rec.SrcIP, rec.SrcPort)
 	c.byFlow[flowKey] = rec
-	c.byIP[rec.SrcIP] = rec
 }
 
 func (c *synCache) Lookup(ip net.IP, port uint16) *TCPSynRecord {
@@ -126,15 +131,9 @@ func (c *synCache) pruneLocked(now time.Time) {
 			delete(c.byFlow, k)
 		}
 	}
-	for k, rec := range c.byIP {
-		if now.Sub(rec.CapturedAt) > synCacheTTL {
-			delete(c.byIP, k)
-		}
-	}
-	// If still at capacity after expiring old entries, clear maps to stay bounded.
+	// If still at capacity after expiring old entries, clear map to stay bounded.
 	if len(c.byFlow) >= synCacheMaxSize {
 		c.byFlow = make(map[string]*TCPSynRecord)
-		c.byIP = make(map[string]*TCPSynRecord)
 	}
 }
 
@@ -264,6 +263,7 @@ func parseSynPacket(raw []byte, hasEthernet bool) (*TCPSynRecord, bool) {
 	if (flags & 0x12) != 0x02 { // SYN=1, ACK=0 only
 		return nil, false
 	}
+	hasECN := (flags & 0xc0) != 0
 
 	srcPort := binary.BigEndian.Uint16(tcp[0:2])
 	dstPort := binary.BigEndian.Uint16(tcp[2:4])
@@ -273,6 +273,8 @@ func parseSynPacket(raw []byte, hasEthernet bool) (*TCPSynRecord, bool) {
 	var options []uint8
 	var mss uint16
 	var wscale uint8
+	var hasTimestamp bool
+	var tsVal uint32
 
 	for i := 0; i < len(tcpOpts); {
 		kind := tcpOpts[i]
@@ -301,6 +303,11 @@ func parseSynPacket(raw []byte, hasEthernet bool) (*TCPSynRecord, bool) {
 			if optLen == 3 {
 				wscale = tcpOpts[i+2]
 			}
+		case 8: // Timestamps (TSval + TSecr)
+			if optLen == 10 {
+				hasTimestamp = true
+				tsVal = binary.BigEndian.Uint32(tcpOpts[i+2 : i+6])
+			}
 		}
 		i += optLen
 	}
@@ -308,19 +315,26 @@ func parseSynPacket(raw []byte, hasEthernet bool) (*TCPSynRecord, bool) {
 	optStr := formatTCPOptions(options)
 	ja4t := computeJA4T(window, options, mss, wscale)
 	inferredOS := inferOSFromSyn(ttl, optStr)
+	tsPart := ""
+	if hasTimestamp {
+		tsPart = fmt.Sprintf(", ts=%d", tsVal)
+	}
 	summary := fmt.Sprintf(
-		"syn(ja4t=%s, ttl=%d, win=%d, mss=%d, wscale=%d, df=%v)",
-		ja4t, ttl, window, mss, wscale, df,
+		"syn(ja4t=%s, ttl=%d, win=%d, mss=%d, wscale=%d, df=%v, ecn=%v%s)",
+		ja4t, ttl, window, mss, wscale, df, hasECN, tsPart,
 	)
 
 	return &TCPSynRecord{
-		SrcIP:       srcIP,
-		SrcPort:     srcPort,
-		DstPort:     dstPort,
-		IPVersion:   ipVersion,
-		TTL:         ttl,
-		DF:          df,
-		Window:      window,
+		SrcIP:        srcIP,
+		SrcPort:      srcPort,
+		DstPort:      dstPort,
+		IPVersion:    ipVersion,
+		TTL:          ttl,
+		DF:           df,
+		HasECN:       hasECN,
+		HasTimestamp: hasTimestamp,
+		TSVal:        tsVal,
+		Window:       window,
 		MSS:         mss,
 		WindowScale: wscale,
 		Options:     options,

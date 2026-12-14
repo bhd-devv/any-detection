@@ -29,12 +29,153 @@ type connCtxKey struct{}
 type reqCtxKey struct{}
 
 type ConnFingerprint struct {
-	TLS       *TLSFingerprint
-	H2Snooper *h2SnooperConn
-	TCP       TCPFingerprint
-	// Результат узгодження TLS (окремо від пропозиції клієнта в ClientHello).
-	NegotiatedVersion uint16
-	NegotiatedALPN    string
+	TLS                *TLSFingerprint
+	H2Snooper          *h2SnooperConn
+	TCP                TCPFingerprint
+	// Результат узгодження TLS (окремо від пропозиції клієннта в ClientHello).
+	NegotiatedVersion  uint16
+	NegotiatedALPN     string
+	DidResume          bool
+	RemoteIP           string
+	TLSHandshakeMicros int
+	TLSExtOrderChanged *bool
+	TLSConnCount       int
+}
+
+type NavFingerprint struct {
+	Accept                  string
+	SecFetchUser            string
+	UpgradeInsecureRequests string
+	Priority                string
+	HeaderOrder             string
+	CapturedAt              time.Time
+}
+
+type tlsOrderEntry struct {
+	lastOrder string
+	connCount int
+	changed   bool
+	updatedAt time.Time
+}
+
+type tlsOrderCache struct {
+	mu   sync.Mutex
+	byIP map[string]*tlsOrderEntry
+}
+
+func newTlsOrderCache() *tlsOrderCache {
+	return &tlsOrderCache{byIP: make(map[string]*tlsOrderEntry)}
+}
+
+func tlsOrderKey(ip, ja4 string) string {
+	if ip == "" {
+		return ""
+	}
+	parts := strings.Split(ja4, "_")
+	if len(parts) >= 2 && parts[0] != "" && parts[1] != "" {
+		return ip + "|" + parts[0] + "_" + parts[1]
+	}
+	return ip
+}
+
+func (c *tlsOrderCache) observe(ip, ja4, order string) (changed *bool, count int) {
+	key := tlsOrderKey(ip, ja4)
+	if c == nil || key == "" || order == "" {
+		return nil, 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.byIP) >= 1024 {
+		cutoff := time.Now().Add(-120 * time.Second)
+		for k, v := range c.byIP {
+			if v.updatedAt.Before(cutoff) {
+				delete(c.byIP, k)
+			}
+		}
+		if len(c.byIP) >= 1024 {
+			for k := range c.byIP {
+				delete(c.byIP, k)
+				break
+			}
+		}
+	}
+	entry, ok := c.byIP[key]
+	if !ok || time.Since(entry.updatedAt) > 120*time.Second {
+		c.byIP[key] = &tlsOrderEntry{
+			lastOrder: order,
+			connCount: 1,
+			changed:   false,
+			updatedAt: time.Now(),
+		}
+		return nil, 1
+	}
+	entry.connCount++
+	entry.updatedAt = time.Now()
+	if entry.lastOrder != order {
+		entry.changed = true
+		entry.lastOrder = order
+	}
+	res := entry.changed
+	return &res, entry.connCount
+}
+
+type navCache struct {
+	mu   sync.Mutex
+	byIP map[string]*NavFingerprint
+}
+
+func newNavCache() *navCache {
+	return &navCache{byIP: make(map[string]*NavFingerprint)}
+}
+
+func navKey(ip, ua string) string {
+	if ip == "" {
+		return ""
+	}
+	return ip + "|" + ua
+}
+
+func (c *navCache) set(ip, ua string, nav *NavFingerprint) {
+	key := navKey(ip, ua)
+	if c == nil || key == "" || nav == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.byIP) >= 1024 {
+		cutoff := time.Now().Add(-120 * time.Second)
+		for k, v := range c.byIP {
+			if v.CapturedAt.Before(cutoff) {
+				delete(c.byIP, k)
+			}
+		}
+		if len(c.byIP) >= 1024 {
+			for k := range c.byIP {
+				delete(c.byIP, k)
+				break
+			}
+		}
+	}
+	nav.CapturedAt = time.Now()
+	c.byIP[key] = nav
+}
+
+func (c *navCache) get(ip, ua string) *NavFingerprint {
+	key := navKey(ip, ua)
+	if c == nil || key == "" {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	nav, ok := c.byIP[key]
+	if !ok {
+		return nil
+	}
+	if time.Since(nav.CapturedAt) > 120*time.Second {
+		delete(c.byIP, key)
+		return nil
+	}
+	return nav
 }
 
 // trackedConn — розшифрований потік з'єднання разом із його відбитком.
@@ -106,14 +247,15 @@ func tlsVersionName(v uint16) string {
 // з'єднання (не блокуючи Accept), виконує штатний TLS handshake і
 // маршрутизує за узгодженим ALPN: h2 → http2.Server, інакше → HTTP/1.1.
 type connServer struct {
-	tlsConfig *tls.Config
-	p0fSocket string
-	synCache  *synCache
-	handler   http.Handler
-	h1Server  *http.Server
-	h1Ln      *chanListener
-	h2Server  *http2.Server
-	baseCtx   context.Context
+	tlsConfig     *tls.Config
+	p0fSocket     string
+	synCache      *synCache
+	tlsOrderCache *tlsOrderCache
+	handler       http.Handler
+	h1Server      *http.Server
+	h1Ln          *chanListener
+	h2Server      *http2.Server
+	baseCtx       context.Context
 
 	mu      sync.Mutex
 	h2Conns map[net.Conn]struct{}
@@ -148,7 +290,12 @@ func (cs *connServer) handle(raw net.Conn) {
 	tlsConn := tls.Server(peekedConn, cs.tlsConfig)
 
 	hsCtx, cancel := context.WithTimeout(cs.baseCtx, 10*time.Second)
+	hsStart := time.Now()
 	err := tlsConn.HandshakeContext(hsCtx)
+	hsMicros := int(time.Since(hsStart).Microseconds())
+	if hsMicros < 1 {
+		hsMicros = 1
+	}
 	cancel()
 	if err != nil {
 		if logFingerprints && tlsFP != nil {
@@ -161,12 +308,26 @@ func (cs *connServer) handle(raw net.Conn) {
 
 	state := tlsConn.ConnectionState()
 	snooper := newH2SnooperConn(tlsConn)
+	remoteIPStr := ""
+	if remoteIP != nil {
+		remoteIPStr = remoteIP.String()
+	}
+	var extOrderChanged *bool
+	var tlsConnCount int
+	if tlsFP != nil && tlsFP.RawExtsOrderHex != "" {
+		extOrderChanged, tlsConnCount = cs.tlsOrderCache.observe(remoteIPStr, tlsFP.JA4, tlsFP.RawExtsOrderHex)
+	}
 	fp := &ConnFingerprint{
-		TLS:               tlsFP,
-		H2Snooper:         snooper,
-		TCP:               tcpFP,
-		NegotiatedVersion: state.Version,
-		NegotiatedALPN:    state.NegotiatedProtocol,
+		TLS:                tlsFP,
+		H2Snooper:          snooper,
+		TCP:                tcpFP,
+		NegotiatedVersion:  state.Version,
+		NegotiatedALPN:     state.NegotiatedProtocol,
+		DidResume:          state.DidResume,
+		RemoteIP:           remoteIPStr,
+		TLSHandshakeMicros: hsMicros,
+		TLSExtOrderChanged: extOrderChanged,
+		TLSConnCount:       tlsConnCount,
 	}
 	tc := &trackedConn{Conn: snooper, fp: fp, tlsConn: tlsConn}
 
@@ -202,12 +363,31 @@ func (cs *connServer) closeH2Conns() {
 
 // fingerprintHandler прив'язує HTTP-відбиток (JA4H, порядок заголовків) до
 // конкретного запиту/потоку, а не до з'єднання.
-func fingerprintHandler(next http.Handler) http.Handler {
+func fingerprintHandler(next http.Handler, navs *navCache, quicPort string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var reqFP *RequestFingerprint
 		if fp, ok := r.Context().Value(connCtxKey{}).(*ConnFingerprint); ok && fp != nil && fp.H2Snooper != nil {
-			reqFP := fp.H2Snooper.Lookup(r.Method, r.RequestURI)
+			reqFP = fp.H2Snooper.Lookup(r.Method, r.RequestURI)
 			if reqFP != nil {
 				r = r.WithContext(context.WithValue(r.Context(), reqCtxKey{}, reqFP))
+			}
+			isNav := r.Method == http.MethodGet &&
+				(r.URL.Path == "/" || strings.EqualFold(r.Header.Get("Sec-Fetch-Mode"), "navigate"))
+			if isNav && fp.RemoteIP != "" {
+				navOrder := ""
+				if reqFP != nil {
+					navOrder = reqFP.HeaderOrder
+				}
+				navs.set(fp.RemoteIP, r.UserAgent(), &NavFingerprint{
+					Accept:                  r.Header.Get("Accept"),
+					SecFetchUser:            r.Header.Get("Sec-Fetch-User"),
+					UpgradeInsecureRequests: r.Header.Get("Upgrade-Insecure-Requests"),
+					Priority:                r.Header.Get("Priority"),
+					HeaderOrder:             navOrder,
+				})
+				if quicPort != "" {
+					w.Header().Add("Alt-Svc", "h3=\":"+quicPort+"\"; ma=60")
+				}
 			}
 			if logFingerprints && r.URL.Path == "/" {
 				akamai := ""
@@ -231,7 +411,7 @@ func fingerprintHandler(next http.Handler) http.Handler {
 }
 
 // applyFingerprintHeaders записує службові заголовки для upstream.
-func applyFingerprintHeaders(req *http.Request, sharedSecret string) {
+func applyFingerprintHeaders(req *http.Request, sharedSecret string, navs *navCache, quics *quicCache) {
 	stripUntrustedHeaders(req.Header)
 	req.Header.Set("X-Forwarded-Proto", "https")
 
@@ -263,6 +443,40 @@ func applyFingerprintHeaders(req *http.Request, sharedSecret string) {
 		if fp.TLS.TLSVersion != "" {
 			req.Header.Set("X-TLS-OFFERED-VERSION", fp.TLS.TLSVersion)
 		}
+		if fp.TLS.SupportedGroupsHex != "" {
+			req.Header.Set("X-TLS-GROUPS", fp.TLS.SupportedGroupsHex)
+		}
+		if fp.TLS.CertCompAlgs != "" {
+			req.Header.Set("X-TLS-CERT-COMP", fp.TLS.CertCompAlgs)
+		}
+		if fp.TLS.RawExtsOrderHex != "" {
+			req.Header.Set("X-TLS-EXT-ORDER", fp.TLS.RawExtsOrderHex)
+		}
+		if fp.TLSExtOrderChanged != nil {
+			req.Header.Set("X-TLS-EXT-ORDER-CHANGED", strconv.FormatBool(*fp.TLSExtOrderChanged))
+		}
+		if fp.TLSConnCount > 0 {
+			req.Header.Set("X-TLS-CONN-COUNT", strconv.Itoa(fp.TLSConnCount))
+		}
+		req.Header.Set("X-TLS-ECH", strconv.FormatBool(fp.TLS.HasECH))
+		req.Header.Set("X-TLS-PQ", strconv.FormatBool(fp.TLS.HasPQKeyExchange))
+		if fp.TLS.KeyShareGroupsHex != "" {
+			req.Header.Set("X-TLS-KEY-SHARE-GROUPS", fp.TLS.KeyShareGroupsHex)
+			req.Header.Set("X-TLS-KEY-SHARE-LEN", strconv.Itoa(fp.TLS.KeyShareTotalLen))
+			req.Header.Set("X-TLS-PQ-KEY-SHARE", strconv.FormatBool(fp.TLS.HasPQKeyShare))
+		}
+		req.Header.Set("X-TLS-PADDING", strconv.FormatBool(fp.TLS.HasPadding))
+		req.Header.Set("X-TLS-SID-LEN", strconv.Itoa(fp.TLS.SessionIDLen))
+		req.Header.Set("X-TLS-SESSION-TICKET", strconv.FormatBool(fp.TLS.HasSessionTicket))
+		req.Header.Set("X-TLS-PSK", strconv.FormatBool(fp.TLS.HasPSK))
+		req.Header.Set("X-TLS-EARLY-DATA", strconv.FormatBool(fp.TLS.HasEarlyData))
+		if fp.TLS.PSKModesHex != "" {
+			req.Header.Set("X-TLS-PSK-MODES", fp.TLS.PSKModesHex)
+		}
+	}
+	req.Header.Set("X-TLS-DID-RESUME", strconv.FormatBool(fp.DidResume))
+	if fp.TLSHandshakeMicros > 0 {
+		req.Header.Set("X-TLS-RTT-US", strconv.Itoa(fp.TLSHandshakeMicros))
 	}
 	if name := tlsVersionName(fp.NegotiatedVersion); name != "" {
 		req.Header.Set("X-TLS-VERSION", name)
@@ -277,6 +491,14 @@ func applyFingerprintHeaders(req *http.Request, sharedSecret string) {
 			}
 			if h2.AkamaiHash != "" {
 				req.Header.Set("X-H2-AKAMAI-HASH", h2.AkamaiHash)
+			}
+			if h2.HasInitialWindowSize {
+				req.Header.Set("X-H2-INIT-WINDOW", strconv.FormatUint(uint64(h2.InitialWindowSize), 10))
+			}
+			req.Header.Set("X-H2-CONN-WU-COUNT", strconv.Itoa(h2.ConnWindowUpdateCount))
+			req.Header.Set("X-H2-STREAM-WU-COUNT", strconv.Itoa(h2.StreamWindowUpdateCount))
+			if h2.StreamWindowUpdates != "" {
+				req.Header.Set("X-H2-STREAM-WUS", h2.StreamWindowUpdates)
 			}
 		}
 	}
@@ -294,6 +516,16 @@ func applyFingerprintHeaders(req *http.Request, sharedSecret string) {
 		if reqFP.PseudoOrder != "" {
 			req.Header.Set("X-H2-PSEUDO-ORDER", reqFP.PseudoOrder)
 		}
+		if reqFP.HeaderPriority != "" {
+			req.Header.Set("X-H2-HEADER-PRIORITY", reqFP.HeaderPriority)
+		}
+		if reqFP.HTTPVersion == "HTTP/2.0" {
+			req.Header.Set("X-H2-TE-TRAILERS", strconv.FormatBool(reqFP.HasTeTrailers))
+			if reqFP.HpackLiteralCount > 0 {
+				req.Header.Set("X-H2-HPACK-HUFFMAN", strconv.FormatBool(reqFP.HpackHuffmanCount > 0))
+				req.Header.Set("X-H2-HPACK-STATS", strconv.Itoa(reqFP.HpackHuffmanCount)+"/"+strconv.Itoa(reqFP.HpackLiteralCount))
+			}
+		}
 	} else {
 		// Відбиток саме цього запиту не знайдено — нічого не успадковуємо.
 		req.Header.Set("X-HTTP-FP-SCOPE", "unavailable")
@@ -301,6 +533,45 @@ func applyFingerprintHeaders(req *http.Request, sharedSecret string) {
 			req.Header.Set("X-HTTP-VERSION", "HTTP/2.0")
 		} else if req.Proto != "" {
 			req.Header.Set("X-HTTP-VERSION", req.Proto)
+		}
+	}
+	if nav := navs.get(fp.RemoteIP, req.UserAgent()); nav != nil {
+		if nav.Accept != "" {
+			req.Header.Set("X-NAV-ACCEPT", nav.Accept)
+		}
+		if nav.HeaderOrder != "" {
+			req.Header.Set("X-NAV-HEADER-ORDER", nav.HeaderOrder)
+		}
+		if nav.SecFetchUser != "" {
+			req.Header.Set("X-NAV-SEC-FETCH-USER", nav.SecFetchUser)
+		}
+		if nav.UpgradeInsecureRequests != "" {
+			req.Header.Set("X-NAV-UIR", nav.UpgradeInsecureRequests)
+		}
+		if nav.Priority != "" {
+			req.Header.Set("X-NAV-PRIORITY", nav.Priority)
+		}
+	}
+	if qfp := quics.getForTLS(fp.RemoteIP, fp.TLS); qfp != nil {
+		if qfp.Version != "" {
+			req.Header.Set("X-QUIC-VERSION", qfp.Version)
+		}
+		if qfp.JA4 != "" {
+			req.Header.Set("X-QUIC-JA4", qfp.JA4)
+		}
+		if qfp.JA4Raw != "" {
+			req.Header.Set("X-QUIC-JA4-RAW", qfp.JA4Raw)
+		}
+		if qfp.TransportParamsOrder != "" {
+			req.Header.Set("X-QUIC-TP", qfp.TransportParamsOrder)
+		}
+		req.Header.Set("X-QUIC-GREASE-BIT", strconv.FormatBool(qfp.HasGreaseBit))
+		req.Header.Set("X-QUIC-GOOGLE-PARAM", strconv.FormatBool(qfp.HasGoogleParam))
+		if qfp.InitialMaxData > 0 {
+			req.Header.Set("X-QUIC-MAX-DATA", strconv.FormatUint(qfp.InitialMaxData, 10))
+		}
+		if qfp.MaxIdleTimeout > 0 {
+			req.Header.Set("X-QUIC-IDLE-TIMEOUT", strconv.FormatUint(qfp.MaxIdleTimeout, 10))
 		}
 	}
 	if fp.TCP.Source != "" {
@@ -346,6 +617,15 @@ func applyFingerprintHeaders(req *http.Request, sharedSecret string) {
 	if fp.TCP.P0f != "" {
 		req.Header.Set("X-TCP-P0F", fp.TCP.P0f)
 	}
+	if fp.TCP.DFKnown {
+		req.Header.Set("X-TCP-DF", strconv.FormatBool(fp.TCP.DF))
+	}
+	if strings.HasPrefix(fp.TCP.Source, "syn_exact") {
+		req.Header.Set("X-TCP-ECN", strconv.FormatBool(fp.TCP.HasECN))
+		if fp.TCP.HasTimestamp {
+			req.Header.Set("X-TCP-TS-VAL", strconv.FormatUint(uint64(fp.TCP.TSVal), 10))
+		}
+	}
 }
 
 func generateSelfSignedCert() (tls.Certificate, error) {
@@ -387,6 +667,8 @@ func stripUntrustedHeaders(h http.Header) {
 			strings.HasPrefix(upper, "X-H2-") ||
 			strings.HasPrefix(upper, "X-HTTP-") ||
 			strings.HasPrefix(upper, "X-TCP-") ||
+			strings.HasPrefix(upper, "X-NAV-") ||
+			strings.HasPrefix(upper, "X-QUIC-") ||
 			upper == "X-PROXY-SECRET" {
 			h.Del(key)
 		}
@@ -452,6 +734,19 @@ func main() {
 	stopSyn := startSynCapture(listenAddr, synCaptureMode, cache)
 	defer stopSyn()
 
+	navs := newNavCache()
+	tlsOrders := newTlsOrderCache()
+	quics := newQuicCache()
+	quicEnabled := strings.EqualFold(strings.TrimSpace(os.Getenv("PROXY_QUIC_PROBE")), "true")
+	quicPort := ""
+	if quicEnabled {
+		if _, p, err := net.SplitHostPort(listenAddr); err == nil {
+			quicPort = p
+		}
+	}
+	stopQuic := startQuicSniffer(listenAddr, quicEnabled, quics)
+	defer stopQuic()
+
 	rp := httputil.NewSingleHostReverseProxy(upstreamURL)
 	origDirector := rp.Director
 	rp.Director = func(req *http.Request) {
@@ -464,7 +759,7 @@ func main() {
 		if host, _, err := net.SplitHostPort(req.RemoteAddr); err == nil {
 			req.Header.Set("X-Real-IP", host)
 		}
-		applyFingerprintHeaders(req, sharedSecret)
+		applyFingerprintHeaders(req, sharedSecret, navs, quics)
 	}
 	// ReverseProxy дописує X-Forwarded-For з RemoteAddr; попереднє значення
 	// від клієнта прибираємо, щоб ланцюг починався з перевіреної адреси.
@@ -478,7 +773,7 @@ func main() {
 		log.Fatalf("failed listening on %s: %v", listenAddr, err)
 	}
 
-	handler := fingerprintHandler(baseHandler)
+	handler := fingerprintHandler(baseHandler, navs, quicPort)
 	h1Ln := newChanListener(tcpLn.Addr())
 	srv := &http.Server{
 		Handler:           handler,
@@ -496,15 +791,16 @@ func main() {
 	defer cancelBase()
 
 	cs := &connServer{
-		tlsConfig: tlsCfg,
-		p0fSocket: p0fSocket,
-		synCache:  cache,
-		handler:   handler,
-		h1Server:  srv,
-		h1Ln:      h1Ln,
-		h2Server:  &http2.Server{IdleTimeout: 120 * time.Second},
-		baseCtx:   baseCtx,
-		h2Conns:   make(map[net.Conn]struct{}),
+		tlsConfig:     tlsCfg,
+		p0fSocket:     p0fSocket,
+		synCache:      cache,
+		tlsOrderCache: tlsOrders,
+		handler:       handler,
+		h1Server:      srv,
+		h1Ln:          h1Ln,
+		h2Server:      &http2.Server{IdleTimeout: 120 * time.Second},
+		baseCtx:       baseCtx,
+		h2Conns:       make(map[net.Conn]struct{}),
 	}
 
 	go func() {

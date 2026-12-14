@@ -369,6 +369,74 @@ export function normalizeTlsProbePayload(
     ? asString(proxyHeaders.get("x-tcp-source"))
     : null;
   const hdrRttUs = proxyTrusted ? asNumber(proxyHeaders.get("x-tcp-rtt-us")) : null;
+  const hdrTlsGroups = proxyTrusted ? asString(proxyHeaders.get("x-tls-groups")) : null;
+  const hdrTlsCertComp = proxyTrusted
+    ? asString(proxyHeaders.get("x-tls-cert-comp"))
+    : null;
+  const hdrTlsEch = proxyTrusted ? asString(proxyHeaders.get("x-tls-ech")) : null;
+  const hdrTlsPq = proxyTrusted ? asString(proxyHeaders.get("x-tls-pq")) : null;
+  const hdrTlsKsGroups = proxyTrusted ? asString(proxyHeaders.get("x-tls-key-share-groups")) : null;
+  const hdrTlsKsLen = proxyTrusted ? asNumber(proxyHeaders.get("x-tls-key-share-len")) : null;
+  const hdrTlsPqKs = proxyTrusted ? asString(proxyHeaders.get("x-tls-pq-key-share")) : null;
+  const hdrTlsPadding = proxyTrusted ? asString(proxyHeaders.get("x-tls-padding")) : null;
+  const hdrTlsExtOrder = proxyTrusted ? asString(proxyHeaders.get("x-tls-ext-order")) : null;
+  const hdrTlsExtChanged = proxyTrusted
+    ? asString(proxyHeaders.get("x-tls-ext-order-changed"))
+    : null;
+  const hdrTlsConnCount = proxyTrusted ? asNumber(proxyHeaders.get("x-tls-conn-count")) : null;
+  const hdrTlsSidLen = proxyTrusted ? asNumber(proxyHeaders.get("x-tls-sid-len")) : null;
+  const hdrTlsSessionTicket = proxyTrusted
+    ? asString(proxyHeaders.get("x-tls-session-ticket"))
+    : null;
+  const hdrTlsPsk = proxyTrusted ? asString(proxyHeaders.get("x-tls-psk")) : null;
+  const hdrTlsEarlyData = proxyTrusted ? asString(proxyHeaders.get("x-tls-early-data")) : null;
+  const hdrTlsPskModes = proxyTrusted ? asString(proxyHeaders.get("x-tls-psk-modes")) : null;
+  const hdrTlsDidResume = proxyTrusted ? asString(proxyHeaders.get("x-tls-did-resume")) : null;
+  const hdrTlsRttUs = proxyTrusted ? asNumber(proxyHeaders.get("x-tls-rtt-us")) : null;
+  const hdrH2HeaderPrio = proxyTrusted
+    ? asString(proxyHeaders.get("x-h2-header-priority"))
+    : null;
+  const hdrH2InitWindow = proxyTrusted ? asNumber(proxyHeaders.get("x-h2-init-window")) : null;
+  const hdrH2ConnWuCount = proxyTrusted ? asNumber(proxyHeaders.get("x-h2-conn-wu-count")) : null;
+  const hdrH2StreamWuCount = proxyTrusted ? asNumber(proxyHeaders.get("x-h2-stream-wu-count")) : null;
+  const hdrH2StreamWus = proxyTrusted ? asString(proxyHeaders.get("x-h2-stream-wus")) : null;
+  const hdrH2TeTrailers = proxyTrusted ? asString(proxyHeaders.get("x-h2-te-trailers")) : null;
+  const hdrH2HpackHuffman = proxyTrusted ? asString(proxyHeaders.get("x-h2-hpack-huffman")) : null;
+  const hdrH2HpackStats = proxyTrusted ? asString(proxyHeaders.get("x-h2-hpack-stats")) : null;
+  const hdrNavAccept = proxyTrusted ? asString(proxyHeaders.get("x-nav-accept")) : null;
+  const hdrNavOrder = proxyTrusted ? asString(proxyHeaders.get("x-nav-header-order")) : null;
+  const hdrNavSecFetchUser = proxyTrusted
+    ? asString(proxyHeaders.get("x-nav-sec-fetch-user"))
+    : null;
+  const hdrNavUir = proxyTrusted ? asString(proxyHeaders.get("x-nav-uir")) : null;
+  const hdrNavPriority = proxyTrusted ? asString(proxyHeaders.get("x-nav-priority")) : null;
+  const hdrQuicVersion = proxyTrusted ? asString(proxyHeaders.get("x-quic-version")) : null;
+  const hdrQuicJa4 = proxyTrusted ? asString(proxyHeaders.get("x-quic-ja4")) : null;
+  const hdrQuicJa4Raw = proxyTrusted ? asString(proxyHeaders.get("x-quic-ja4-raw")) : null;
+  const hdrQuicTp = proxyTrusted ? asString(proxyHeaders.get("x-quic-tp")) : null;
+  const hdrQuicGrease = proxyTrusted ? asString(proxyHeaders.get("x-quic-grease-bit")) : null;
+  const hdrQuicGoogle = proxyTrusted ? asString(proxyHeaders.get("x-quic-google-param")) : null;
+  const hdrQuicMaxData = proxyTrusted ? asNumber(proxyHeaders.get("x-quic-max-data")) : null;
+  const hdrQuicIdle = proxyTrusted ? asNumber(proxyHeaders.get("x-quic-idle-timeout")) : null;
+  const hdrTcpDf = proxyTrusted ? asString(proxyHeaders.get("x-tcp-df")) : null;
+  const hdrTcpEcn = proxyTrusted ? asString(proxyHeaders.get("x-tcp-ecn")) : null;
+  const hdrTcpTsVal = proxyTrusted ? asNumber(proxyHeaders.get("x-tcp-ts-val")) : null;
+
+  const parseBoolStr = (raw: string | null): boolean | null => {
+    if (!raw) return null;
+    const lower = raw.toLowerCase();
+    if (lower === "true") return true;
+    if (lower === "false") return false;
+    return null;
+  };
+  const parseCsvList = (raw: string | null): string[] | null => {
+    if (!raw) return null;
+    const items = raw
+      .split(",")
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean);
+    return items.length > 0 ? items : null;
+  };
 
   // Зовнішня проба — незалежне спостереження; парсимо її завжди, навіть коли
   // є дані від проксі, щоб не втрачати адресу проби.
@@ -407,6 +475,27 @@ export function normalizeTlsProbePayload(
         ciphersCount: ja4Info.ciphersCount,
         extensionsCount: ja4Info.extensionsCount,
         hasGrease,
+        supportedGroups: parseCsvList(hdrTlsGroups),
+        certCompression: parseCsvList(hdrTlsCertComp),
+        hasEch: parseBoolStr(hdrTlsEch),
+        hasPqKeyExchange: parseBoolStr(hdrTlsPq),
+        keyShareGroups: parseCsvList(hdrTlsKsGroups),
+        keyShareLen: hdrTlsKsLen,
+        hasPqKeyShare: parseBoolStr(hdrTlsPqKs),
+        hasPadding: parseBoolStr(hdrTlsPadding),
+        extOrder: hdrTlsExtOrder,
+        extOrderChanged: parseBoolStr(hdrTlsExtChanged),
+        connCount: hdrTlsConnCount,
+        sessionIdLen: hdrTlsSidLen,
+        hasSessionTicket: parseBoolStr(hdrTlsSessionTicket),
+        hasPsk: parseBoolStr(hdrTlsPsk),
+        hasEarlyData: parseBoolStr(hdrTlsEarlyData),
+        pskModes: hdrTlsPskModes,
+        didResume: parseBoolStr(hdrTlsDidResume),
+        handshakeRttMs:
+          hdrTlsRttUs !== null && hdrTlsRttUs > 0
+            ? Number((hdrTlsRttUs / 1000).toFixed(2))
+            : null,
       },
       http: {
         version: hdrHttpVersion ?? siteNextHopProtocol,
@@ -420,7 +509,33 @@ export function normalizeTlsProbePayload(
         siteNextHopProtocol,
         ja4h: hdrJa4h,
         headerOrder: hdrHeaderOrder,
+        headerPriority: hdrH2HeaderPrio,
+        initialWindowSize: hdrH2InitWindow,
+        connWindowUpdateCount: hdrH2ConnWuCount,
+        streamWindowUpdateCount: hdrH2StreamWuCount,
+        streamWindowUpdates: hdrH2StreamWus,
+        hasTeTrailers: parseBoolStr(hdrH2TeTrailers),
+        hpackHuffman: parseBoolStr(hdrH2HpackHuffman),
+        hpackStats: hdrH2HpackStats,
+        navAccept: hdrNavAccept,
+        navHeaderOrder: hdrNavOrder,
+        navSecFetchUser: hdrNavSecFetchUser,
+        navUpgradeInsecureRequests: hdrNavUir,
+        navPriority: hdrNavPriority,
       },
+      quic:
+        hdrQuicJa4 || hdrQuicTp || hdrQuicVersion
+          ? {
+              version: hdrQuicVersion,
+              ja4: hdrQuicJa4,
+              ja4Raw: hdrQuicJa4Raw,
+              transportParams: hdrQuicTp,
+              hasGreaseBit: parseBoolStr(hdrQuicGrease),
+              hasGoogleParam: parseBoolStr(hdrQuicGoogle),
+              initialMaxData: hdrQuicMaxData,
+              maxIdleTimeout: hdrQuicIdle,
+            }
+          : null,
       tcpIp: {
         ipVersion,
         ttl: hdrTtl,
@@ -434,6 +549,9 @@ export function normalizeTlsProbePayload(
         p0f: hdrP0f,
         ja4t: hdrJa4t,
         tcpOptions: hdrTcpOptions,
+        df: parseBoolStr(hdrTcpDf),
+        ecn: parseBoolStr(hdrTcpEcn),
+        tsVal: hdrTcpTsVal,
         rttMs: hdrRttUs !== null && hdrRttUs > 0 ? Number((hdrRttUs / 1000).toFixed(1)) : null,
       },
     };

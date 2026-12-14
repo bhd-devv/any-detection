@@ -5,6 +5,7 @@ import type {
   ClientContext,
   ClientNetworkSubmission,
   DnsLeakSession,
+  PreviousFingerprintSnapshot,
   WebRtcProbeResult,
 } from "@/modules/network/types";
 
@@ -62,48 +63,144 @@ function parseCandidateLine(candidateStr: string): {
   ipOrHost: string | null;
   type: string | null;
   protocol: string | null;
+  relatedAddress: string | null;
 } {
-  // Format: candidate:<foundation> <component> <protocol> <priority> <ip> <port> typ <type> ...
+  // Format: candidate:<foundation> <component> <protocol> <priority> <ip> <port> typ <type> [raddr <ip> rport <port>] ...
   const parts = candidateStr.trim().split(/\s+/);
   const ipOrHost = parts[4] ?? null;
   const protocol = parts[2]?.toLowerCase() ?? null;
   const typIdx = parts.indexOf("typ");
   const type = typIdx >= 0 ? (parts[typIdx + 1] ?? null) : null;
-  return { ipOrHost, type, protocol };
+  const raddrIdx = parts.indexOf("raddr");
+  const relatedAddress = raddrIdx >= 0 ? (parts[raddrIdx + 1] ?? null) : null;
+  return { ipOrHost, type, protocol, relatedAddress };
 }
 
-async function runWebRtcProbe(): Promise<WebRtcProbeResult> {
-  if (typeof window === "undefined" || typeof RTCPeerConnection === "undefined") {
+function inspectSdpEngine(sdp: string | undefined | null): {
+  sdpEngine: "chrome" | "firefox" | "unknown";
+  sdpOrigin: string | null;
+  sdpHasMsidSemanticWms: boolean | null;
+  sdpIceUfragLen: number | null;
+  sdpIceUfragHexOnly: boolean | null;
+  sdpIcePwdLen: number | null;
+  sdpHasExtmapAllowMixed: boolean | null;
+  sdpMaxMessageSize: number | null;
+} {
+  if (!sdp) {
     return {
-      supported: false,
-      blockedOrEmpty: true,
-      publicIps: [],
-      localIps: [],
-      mdnsHosts: [],
-      candidateTypes: [],
-      error: "RTCPeerConnection недоступний.",
+      sdpEngine: "unknown",
+      sdpOrigin: null,
+      sdpHasMsidSemanticWms: null,
+      sdpIceUfragLen: null,
+      sdpIceUfragHexOnly: null,
+      sdpIcePwdLen: null,
+      sdpHasExtmapAllowMixed: null,
+      sdpMaxMessageSize: null,
     };
   }
+  const originLine =
+    sdp
+      .split(/\r?\n/)
+      .find((line) => line.startsWith("o="))
+      ?.trim()
+      .slice(0, 120) ?? null;
+  const hasMsid = /^a=msid-semantic:\s*WMS/m.test(sdp);
+  const ufragVal = /^a=ice-ufrag:(.+)$/m.exec(sdp)?.[1]?.trim() ?? null;
+  const pwdVal = /^a=ice-pwd:(.+)$/m.exec(sdp)?.[1]?.trim() ?? null;
+  const sdpIceUfragLen = ufragVal ? ufragVal.length : null;
+  const sdpIceUfragHexOnly = ufragVal ? /^[0-9a-f]+$/.test(ufragVal) : null;
+  const sdpIcePwdLen = pwdVal ? pwdVal.length : null;
+  const sdpHasExtmapAllowMixed = /^a=extmap-allow-mixed/m.test(sdp);
+  const maxMsgRaw = /^a=max-message-size:(\d+)$/m.exec(sdp)?.[1];
+  const sdpMaxMessageSize =
+    maxMsgRaw && Number.isFinite(Number(maxMsgRaw)) ? Number(maxMsgRaw) : null;
 
+  let sdpEngine: "chrome" | "firefox" | "unknown" = "unknown";
+  if (
+    originLine &&
+    (/^o=mozilla/i.test(originLine) || originLine.includes("THIS_IS_SDPARTA"))
+  ) {
+    sdpEngine = "firefox";
+  } else if (
+    originLine &&
+    /^o=-\s+\d+\s+\d+\s+IN\s+IP4\s+127\.0\.0\.1/.test(originLine) &&
+    hasMsid
+  ) {
+    sdpEngine = "chrome";
+  } else if (
+    sdpIceUfragHexOnly &&
+    sdpIceUfragLen === 8 &&
+    sdpIcePwdLen === 32 &&
+    !sdpHasExtmapAllowMixed
+  ) {
+    sdpEngine = "firefox";
+  } else if (
+    sdpIceUfragLen === 4 &&
+    sdpIcePwdLen === 24 &&
+    sdpHasExtmapAllowMixed
+  ) {
+    sdpEngine = "chrome";
+  }
+
+  return {
+    sdpEngine,
+    sdpOrigin: originLine,
+    sdpHasMsidSemanticWms: hasMsid,
+    sdpIceUfragLen,
+    sdpIceUfragHexOnly,
+    sdpIcePwdLen,
+    sdpHasExtmapAllowMixed,
+    sdpMaxMessageSize,
+  };
+}
+
+async function gatherWebRtcIpsFromCtor(
+  RtcCtor: typeof RTCPeerConnection,
+  timeoutMs: number,
+): Promise<{
+  publicIps: Set<string>;
+  localIps: Set<string>;
+  mdnsHosts: Set<string>;
+  candidateTypes: Set<string>;
+  relatedAddresses: Set<string>;
+  candidates: Map<string, NonNullable<WebRtcProbeResult["candidates"]>[number]>;
+  gatheringStatus: NonNullable<WebRtcProbeResult["gatheringStatus"]>;
+  sdpEngine: "chrome" | "firefox" | "unknown";
+  sdpOrigin: string | null;
+  sdpHasMsidSemanticWms: boolean | null;
+  sdpIceUfragLen: number | null;
+  sdpIceUfragHexOnly: boolean | null;
+  sdpIcePwdLen: number | null;
+  sdpHasExtmapAllowMixed: boolean | null;
+  sdpMaxMessageSize: number | null;
+  offerError?: string;
+}> {
   const publicIps = new Set<string>();
   const localIps = new Set<string>();
   const mdnsHosts = new Set<string>();
   const candidateTypes = new Set<string>();
-  // Адреса, сімейство й тип кандидата зберігаються разом.
+  const relatedAddresses = new Set<string>();
   const candidates = new Map<string, NonNullable<WebRtcProbeResult["candidates"]>[number]>();
   let gatheringStatus: NonNullable<WebRtcProbeResult["gatheringStatus"]> = "timeout";
+  let sdpEngine: "chrome" | "firefox" | "unknown" = "unknown";
+  let sdpOrigin: string | null = null;
+  let sdpHasMsidSemanticWms: boolean | null = null;
+  let sdpIceUfragLen: number | null = null;
+  let sdpIceUfragHexOnly: boolean | null = null;
+  let sdpIcePwdLen: number | null = null;
+  let sdpHasExtmapAllowMixed: boolean | null = null;
+  let sdpMaxMessageSize: number | null = null;
   let offerError: string | undefined;
 
   let pc: RTCPeerConnection | null = null;
   try {
-    pc = new RTCPeerConnection({
+    pc = new RtcCtor({
       iceServers: [
         { urls: "stun:stun.l.google.com:19302" },
         { urls: "stun:stun1.l.google.com:19302" },
         { urls: "stun:stun.cloudflare.com:3478" },
       ],
     });
-
     pc.createDataChannel("probe");
 
     await new Promise<void>((resolve) => {
@@ -117,7 +214,7 @@ async function runWebRtcProbe(): Promise<WebRtcProbeResult> {
       const timer = setTimeout(() => {
         gatheringStatus = "timeout";
         finish();
-      }, 3500);
+      }, timeoutMs);
 
       if (!pc) {
         clearTimeout(timer);
@@ -135,8 +232,18 @@ async function runWebRtcProbe(): Promise<WebRtcProbeResult> {
         const candStr = event.candidate.candidate;
         if (!candStr) return;
 
-        const { ipOrHost, type, protocol } = parseCandidateLine(candStr);
+        const { ipOrHost, type, protocol, relatedAddress } = parseCandidateLine(candStr);
         if (type) candidateTypes.add(type);
+
+        if (relatedAddress && relatedAddress !== "0.0.0.0" && relatedAddress !== "::") {
+          const canonRel = canonicalizeIp(relatedAddress);
+          if (canonRel) {
+            relatedAddresses.add(canonRel.ip);
+          } else if (relatedAddress.toLowerCase().endsWith(".local")) {
+            mdnsHosts.add(relatedAddress);
+          }
+        }
+
         if (!ipOrHost) return;
 
         if (ipOrHost.toLowerCase().endsWith(".local")) {
@@ -173,7 +280,18 @@ async function runWebRtcProbe(): Promise<WebRtcProbeResult> {
       };
 
       pc.createOffer()
-        .then((offer) => pc?.setLocalDescription(offer))
+        .then((offer) => {
+          const sdpInfo = inspectSdpEngine(offer?.sdp);
+          sdpEngine = sdpInfo.sdpEngine;
+          sdpOrigin = sdpInfo.sdpOrigin;
+          sdpHasMsidSemanticWms = sdpInfo.sdpHasMsidSemanticWms;
+          sdpIceUfragLen = sdpInfo.sdpIceUfragLen;
+          sdpIceUfragHexOnly = sdpInfo.sdpIceUfragHexOnly;
+          sdpIcePwdLen = sdpInfo.sdpIcePwdLen;
+          sdpHasExtmapAllowMixed = sdpInfo.sdpHasExtmapAllowMixed;
+          sdpMaxMessageSize = sdpInfo.sdpMaxMessageSize;
+          return pc?.setLocalDescription(offer);
+        })
         .catch((err: unknown) => {
           gatheringStatus = "offer_error";
           offerError = err instanceof Error ? err.message : "createOffer failed";
@@ -181,20 +299,134 @@ async function runWebRtcProbe(): Promise<WebRtcProbeResult> {
           finish();
         });
     });
+  } finally {
+    try {
+      pc?.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  return {
+    publicIps,
+    localIps,
+    mdnsHosts,
+    candidateTypes,
+    relatedAddresses,
+    candidates,
+    gatheringStatus,
+    sdpEngine,
+    sdpOrigin,
+    sdpHasMsidSemanticWms,
+    sdpIceUfragLen,
+    sdpIceUfragHexOnly,
+    sdpIcePwdLen,
+    sdpHasExtmapAllowMixed,
+    sdpMaxMessageSize,
+    offerError,
+  };
+}
+
+async function runIframeWebRtcProbe(): Promise<{
+  iframePublicIps: string[];
+}> {
+  if (typeof document === "undefined" || !document.body) {
+    return { iframePublicIps: [] };
+  }
+  const iframe = document.createElement("iframe");
+  iframe.style.display = "none";
+  iframe.setAttribute("aria-hidden", "true");
+  iframe.src = "about:blank";
+
+  try {
+    document.body.appendChild(iframe);
+    const frameWin = iframe.contentWindow as
+      | (Window & { RTCPeerConnection?: typeof RTCPeerConnection })
+      | null;
+    if (!frameWin || typeof frameWin.RTCPeerConnection !== "function") {
+      return { iframePublicIps: [] };
+    }
+    const res = await gatherWebRtcIpsFromCtor(frameWin.RTCPeerConnection, 2500);
+    return { iframePublicIps: Array.from(res.publicIps) };
+  } catch {
+    return { iframePublicIps: [] };
+  } finally {
+    try {
+      iframe.remove();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function runWebRtcProbe(): Promise<WebRtcProbeResult> {
+  if (typeof window === "undefined" || typeof RTCPeerConnection === "undefined") {
+    return {
+      supported: false,
+      blockedOrEmpty: true,
+      publicIps: [],
+      localIps: [],
+      mdnsHosts: [],
+      candidateTypes: [],
+      error: "RTCPeerConnection недоступний.",
+    };
+  }
+
+  try {
+    const [mainRes, iframeRes] = await Promise.all([
+      gatherWebRtcIpsFromCtor(RTCPeerConnection, 3500),
+      runIframeWebRtcProbe(),
+    ]);
+
+    const mainPublicSet = mainRes.publicIps;
+    const iframePublicIps = iframeRes.iframePublicIps;
+    let iframeMismatch = false;
+    if (iframePublicIps.length > 0) {
+      if (mainPublicSet.size === 0) {
+        iframeMismatch = true;
+      } else {
+        const mainFamilies = new Set(
+          Array.from(mainPublicSet)
+            .map((ip) => canonicalizeIp(ip)?.family)
+            .filter((f): f is 4 | 6 => f === 4 || f === 6),
+        );
+        for (const ip of iframePublicIps) {
+          const c = canonicalizeIp(ip);
+          if (c && !mainPublicSet.has(c.ip) && mainFamilies.has(c.family)) {
+            iframeMismatch = true;
+            break;
+          }
+        }
+      }
+    }
 
     const totalCandidates =
-      publicIps.size + localIps.size + mdnsHosts.size + candidateTypes.size;
+      mainRes.publicIps.size +
+      mainRes.localIps.size +
+      mainRes.mdnsHosts.size +
+      mainRes.candidateTypes.size;
 
     return {
       supported: true,
       blockedOrEmpty: totalCandidates === 0,
-      publicIps: Array.from(publicIps),
-      localIps: Array.from(localIps),
-      mdnsHosts: Array.from(mdnsHosts),
-      candidateTypes: Array.from(candidateTypes),
-      candidates: Array.from(candidates.values()).slice(0, 32),
-      gatheringStatus,
-      error: offerError,
+      publicIps: Array.from(mainRes.publicIps),
+      localIps: Array.from(mainRes.localIps),
+      mdnsHosts: Array.from(mainRes.mdnsHosts),
+      candidateTypes: Array.from(mainRes.candidateTypes),
+      relatedAddresses: Array.from(mainRes.relatedAddresses),
+      iframePublicIps,
+      iframeMismatch,
+      candidates: Array.from(mainRes.candidates.values()).slice(0, 32),
+      gatheringStatus: mainRes.gatheringStatus,
+      sdpEngine: mainRes.sdpEngine,
+      sdpOrigin: mainRes.sdpOrigin,
+      sdpHasMsidSemanticWms: mainRes.sdpHasMsidSemanticWms,
+      sdpIceUfragLen: mainRes.sdpIceUfragLen,
+      sdpIceUfragHexOnly: mainRes.sdpIceUfragHexOnly,
+      sdpIcePwdLen: mainRes.sdpIcePwdLen,
+      sdpHasExtmapAllowMixed: mainRes.sdpHasExtmapAllowMixed,
+      sdpMaxMessageSize: mainRes.sdpMaxMessageSize,
+      error: mainRes.offerError,
     };
   } catch (error) {
     return {
@@ -206,12 +438,6 @@ async function runWebRtcProbe(): Promise<WebRtcProbeResult> {
       candidateTypes: [],
       error: error instanceof Error ? error.message : "Помилка WebRTC-проби.",
     };
-  } finally {
-    try {
-      pc?.close();
-    } catch {
-      // ignore
-    }
   }
 }
 
@@ -268,6 +494,13 @@ function collectClientContext(): {
     siteNextHopProtocol = null;
   }
 
+  const now = new Date();
+  const year = now.getUTCFullYear();
+  const janOffsetMinutes = -new Date(Date.UTC(year, 0, 15, 12, 0, 0)).getTimezoneOffset();
+  const julOffsetMinutes = -new Date(Date.UTC(year, 6, 15, 12, 0, 0)).getTimezoneOffset();
+  const dateStrMatch = /\(([^)]+)\)\s*$/.exec(now.toString());
+  const dateStringTz = dateStrMatch?.[1]?.trim() || null;
+
   return {
     siteNextHopProtocol,
     clientContext: {
@@ -277,8 +510,11 @@ function collectClientContext(): {
       uaPlatform,
       languages: Array.from(navigator.languages ?? []),
       timezone,
-      timezoneOffsetMinutes: -new Date().getTimezoneOffset(),
-      measuredAt: new Date().toISOString(),
+      timezoneOffsetMinutes: -now.getTimezoneOffset(),
+      measuredAt: now.toISOString(),
+      janOffsetMinutes,
+      julOffsetMinutes,
+      dateStringTz,
     },
   };
 }
@@ -319,12 +555,16 @@ export async function runClientNetworkProbes(
   options: {
     tlsProbeUrl: string;
     dnsSession: DnsLeakSession | null;
+    previousFingerprints?: PreviousFingerprintSnapshot | null;
   },
   onStage?: (stage: string) => void,
 ): Promise<ClientNetworkSubmission> {
   onStage?.("Збір TLS / HTTP2 / TCP, WebRTC та DNS сигналів...");
 
   const { clientContext, siteNextHopProtocol } = collectClientContext();
+  if (options.previousFingerprints) {
+    clientContext.previousFingerprints = options.previousFingerprints;
+  }
 
   const [tlsResult, webrtcResult] = await Promise.all([
     runTlsHttp2TcpProbe(options.tlsProbeUrl),

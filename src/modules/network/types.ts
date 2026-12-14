@@ -90,6 +90,24 @@ export interface NormalizedTlsH2Tcp {
     ciphersCount: number | null;
     extensionsCount: number | null;
     hasGrease: boolean | null;
+    supportedGroups?: string[] | null;
+    certCompression?: string[] | null;
+    hasEch?: boolean | null;
+    hasPqKeyExchange?: boolean | null;
+    keyShareGroups?: string[] | null;
+    keyShareLen?: number | null;
+    hasPqKeyShare?: boolean | null;
+    hasPadding?: boolean | null;
+    extOrder?: string | null;
+    extOrderChanged?: boolean | null;
+    connCount?: number | null;
+    sessionIdLen?: number | null;
+    hasSessionTicket?: boolean | null;
+    hasPsk?: boolean | null;
+    hasEarlyData?: boolean | null;
+    pskModes?: string | null;
+    didResume?: boolean | null;
+    handshakeRttMs?: number | null;
   };
   http: {
     version: string | null;
@@ -103,7 +121,30 @@ export interface NormalizedTlsH2Tcp {
     headerOrder: string | null;
     /** request — JA4H саме цього запиту; connection — лише першого запиту з'єднання. */
     fingerprintScope: "request" | "connection" | "unavailable";
+    headerPriority?: string | null;
+    initialWindowSize?: number | null;
+    connWindowUpdateCount?: number | null;
+    streamWindowUpdateCount?: number | null;
+    streamWindowUpdates?: string | null;
+    hasTeTrailers?: boolean | null;
+    hpackHuffman?: boolean | null;
+    hpackStats?: string | null;
+    navAccept?: string | null;
+    navHeaderOrder?: string | null;
+    navSecFetchUser?: string | null;
+    navUpgradeInsecureRequests?: string | null;
+    navPriority?: string | null;
   };
+  quic?: {
+    version: string | null;
+    ja4: string | null;
+    ja4Raw: string | null;
+    transportParams: string | null;
+    hasGreaseBit: boolean | null;
+    hasGoogleParam: boolean | null;
+    initialMaxData: number | null;
+    maxIdleTimeout: number | null;
+  } | null;
   tcpIp: {
     ipVersion: number | null;
     ttl: number | null;
@@ -118,6 +159,12 @@ export interface NormalizedTlsH2Tcp {
     p0f: string | null;
     ja4t: string | null;
     tcpOptions: string | null;
+    /** Don't Fragment (DF) прапор з SYN-пакета. */
+    df?: boolean | null;
+    /** ECN-прапори (ECE/CWR) у TCP SYN. */
+    ecn?: boolean | null;
+    /** TCP Timestamp (TSval) із SYN-опції kind=8. */
+    tsVal?: number | null;
     /** RTT TCP-рукостискання з боку сервера, мс (Go-проксі). */
     rttMs?: number | null;
   };
@@ -137,8 +184,22 @@ export interface WebRtcProbeResult {
     protocol: string | null;
     scope: "public" | "local" | "mdns";
   }>;
+  /** Непорожні raddr з ICE-кандидатів (напр. прихований LAN IP за srflx). */
+  relatedAddresses?: string[];
+  /** Публічні IP, зібрані через WebRTC всередині чистого iframe. */
+  iframePublicIps?: string[];
+  /** true, якщо WebRTC у iframe розкрив інший IP або обійшов блокування у main. */
+  iframeMismatch?: boolean;
   /** complete — збір ICE завершено; timeout — вийшов час; offer_error — помилка createOffer. */
   gatheringStatus?: "complete" | "timeout" | "offer_error";
+  sdpEngine?: "chrome" | "firefox" | "unknown";
+  sdpOrigin?: string | null;
+  sdpHasMsidSemanticWms?: boolean | null;
+  sdpIceUfragLen?: number | null;
+  sdpIceUfragHexOnly?: boolean | null;
+  sdpIcePwdLen?: number | null;
+  sdpHasExtmapAllowMixed?: boolean | null;
+  sdpMaxMessageSize?: number | null;
   error?: string;
 }
 
@@ -209,6 +270,17 @@ export interface IpIntelResult {
   error?: string;
 }
 
+export interface PreviousFingerprintSnapshot {
+  userAgent: string;
+  webglRenderer: string | null;
+  dpr: number;
+  canvasHash: string | null;
+  audioHash: string | null;
+  webglReadPixelsHash: string | null;
+  clientRectsHash: string | null;
+  svgHash: string | null;
+}
+
 export interface ClientContext {
   userAgent: string;
   platform: string;
@@ -219,8 +291,16 @@ export interface ClientContext {
   timezoneOffsetMinutes: number;
   /** Момент вимірювання зсуву (ISO), щоб звіряти його з назвою зони. */
   measuredAt?: string;
+  /** Зсув часового поясу JS у січні (15 січня поточного року), хв — для перевірки DST. */
+  janOffsetMinutes?: number | null;
+  /** Зсув часового поясу JS у липні (15 липня поточного року), хв — для перевірки DST. */
+  julOffsetMinutes?: number | null;
+  /** Текстова назва зони з Date.prototype.toString() у дужках. */
+  dateStringTz?: string | null;
   /** Мінімальний HTTP RTT до цього ж сайту з браузера, мс (Resource Timing). */
   httpRttMs?: number | null;
+  /** Хеші попереднього запуску для викриття крос-сесійного детермінованого шуму. */
+  previousFingerprints?: PreviousFingerprintSnapshot | null;
 }
 
 export interface ClientNetworkSubmission {

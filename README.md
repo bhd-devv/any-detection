@@ -1,8 +1,8 @@
-# Antidetect Inspector — Base
+# Antidetect Inspector
 
-Базова платформа на **Next.js 15 (App Router) + TypeScript + Tailwind CSS**, підготовлена до деплою через **Coolify**, із простою авторизацією через змінні оточення (`.env`) та інтеграцією AI через **sub2api** (`astra 6.3`).
+Комплексний інспектор мережевого, рушійного та поведінкового фінгерпринтингу для перевірки **Google Chrome** і **Mozilla Firefox** на **Next.js 15 (App Router) + TypeScript + Tailwind CSS + Go reverse-proxy**, підготовлений до деплою через **Coolify**, із env-авторизацією та AI-аналізом через **sub2api** (`astra 6.3`).
 
-> Функціонал збору фінгерпринтів / перевірки антидетектів ще не додавався — у репозиторії лише чиста основа.
+> Покриває 4 шари діагностики: `2A` (TLS JA3/JA4/PQ/cert-comp, HTTP/2 Akamai, JA4H, TCP SYN JA4T/TTL/WScale/DF, IP/DNS/WebRTC+iframe), `2B` (Main/Iframe/Behemoth/Worker/SharedWorker/ServiceWorker, перевірка прототипів, `navigator` identity, DST/Cross-Intl, фічі ядра), `2C` (Canvas cross-API/toBlob/TextMetrics, WebGL1/2 `readPixels` + WebGPU Worker, AudioContext HW sampleRate/latency, шрифти Canvas vs DOM, ClientRects, SVG `shift-svg`, Scrollbar, `MediaCapabilities`) та `2D` (WebDriver, CDP `Runtime.enable`, Patchright/IPC flooding, Firefox Marionette/Juggler/BiDi, біометрія миші/клавіатури).
 
 ## Стек
 
@@ -85,10 +85,10 @@ npm run build
 
 Еталони, з якими звіряються дані (виміряно на Chrome 157 / Firefox 162, `src/modules/network/references.ts`):
 
-- **TLS-стек** — ALPS (`0x44cd`/`0x4469`) і GREASE для Chrome; `record_size_limit` + `delegated_credentials` без ALPS і GREASE для Firefox; спільний набір шифрів JA4_b `8daaf6152771`. Повний JA4 не порівнюється: кількість розширень у Chrome коливається між з'єднаннями.
+- **TLS-стек** — ALPS (`0x44cd`/`0x4469`), GREASE, `compress_certificate=2` і постквантовий обмін (`X25519MLKEM768`) для Chrome; `record_size_limit` + `delegated_credentials` без ALPS і GREASE для Firefox; браузерний набір шифрів JA4_b (`8daaf6152771`, у старіших Firefox також `5b57614c22b0`). Повний JA4 не порівнюється: кількість розширень у Chrome коливається між з'єднаннями.
 - **HTTP/2** — SETTINGS і WINDOW_UPDATE першого з'єднання та порядок псевдозаголовків.
-- **TCP SYN** — порядок опцій Windows / Linux (Android) / macOS проти ОС з User-Agent (потрібне захоплення SYN на Linux-сервері з `NET_RAW`).
-- **Версія ядра** — 16 фіч JS/CSS/Intl з версіями появи в Chrome і Firefox (`src/modules/lieDetection/versionFeatures.ts`, запас 2 версії).
+- **TCP SYN** — порядок опцій Windows / Linux (Android) / macOS проти ОС з User-Agent, `WScale`, `DF` (потрібне захоплення SYN на Linux-сервері з `NET_RAW`).
+- **Версія ядра** — фічі JS/CSS/Intl (до Chrome 141+ і Firefox 142+) у `src/modules/lieDetection/versionFeatures.ts`, запас 2 версії.
 - **RTT** — RTT TCP-рукостискання з Go-проксі проти мінімального HTTP RTT з браузера (Resource Timing); великий розрив означає проміжний HTTP/SOCKS-проксі.
 
 ## Network Inspector (Етап 2: Go TLS/H2/TCP Proxy + p0f + MaxMind + Strict JSON Schema)

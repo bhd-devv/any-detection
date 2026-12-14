@@ -20,30 +20,74 @@ export interface WorkerUaDataSnapshot {
   allHighEntropyEmpty: boolean;
 }
 
+export interface RealmScreenSnapshot {
+  width: number;
+  height: number;
+  availWidth: number;
+  availHeight: number;
+  colorDepth: number;
+  devicePixelRatio: number;
+}
+
+export interface RealmHttpEcho {
+  ok: boolean;
+  ua: string | null;
+  secChUa: string | null;
+  secChPlatform: string | null;
+  secChMobile: string | null;
+  secChPlatformVersion?: string | null;
+  secChArch?: string | null;
+  secChBitness?: string | null;
+  secChModel?: string | null;
+  secChFullVersionList?: string | null;
+  secChWow64?: string | null;
+  secChFormFactors?: string | null;
+  acceptLanguage: string | null;
+  secFetchDest?: string | null;
+}
+
+export interface WorkerIntegritySnapshot {
+  evalToStringLength: number | null;
+  errorStackStyle: "v8" | "at_symbol" | "other";
+  fnToStringNative: boolean | null;
+  navigatorUaGetterNative: boolean | null;
+  navigatorOwnProps: string[];
+}
+
 export interface RealmSnapshot {
   supported: boolean;
   error?: string;
   userAgent: string | null;
   platform: string | null;
+  oscpu?: string | null;
   hardwareConcurrency: number | null;
   deviceMemory: number | null;
   languages: string[];
   language: string | null;
   timezone: string | null;
   timezoneOffsetMinutes: number | null;
+  temporalTimeZone?: string | null;
+  temporalOffsetMinutes?: number | null;
+  screen?: RealmScreenSnapshot | null;
   locale: string | null;
   webgl: WebGlInfo | null;
   webdriver: boolean | null;
   hasWebdriverProp: boolean;
   userAgentData?: WorkerUaDataSnapshot | null;
+  httpEcho?: RealmHttpEcho | null;
+  workerIntegrity?: WorkerIntegritySnapshot | null;
 }
 
 export interface RealmConsistencyPayload {
   main: RealmSnapshot;
   iframe: RealmSnapshot;
   behemothIframe?: RealmSnapshot;
+  srcdocIframe?: RealmSnapshot;
   worker: RealmSnapshot;
+  nestedWorker?: RealmSnapshot;
+  moduleWorker?: RealmSnapshot;
   sharedWorker: RealmSnapshot;
+  serviceWorker?: RealmSnapshot;
 }
 
 export interface ApiIntegrityEntry {
@@ -60,6 +104,8 @@ export interface ApiIntegrityEntry {
   actualName: string | null;
   lengthValid: boolean;
   actualLength: number | null;
+  nameDescriptorValid?: boolean | null;
+  lengthDescriptorValid?: boolean | null;
   illegalReceiverThrowsTypeError: boolean | null;
   descriptorConfigurable: boolean | null;
   cyclicProtoCaught: boolean | null;
@@ -90,14 +136,46 @@ export interface HighEntropyUaData {
   model: string | null;
   uaFullVersion: string | null;
   fullVersionList: Array<{ brand: string; version: string }>;
+  wow64?: boolean | null;
+  formFactors?: string[];
   error?: string;
 }
 
 export interface IntlInfo {
   locale: string | null;
   timeZone: string | null;
+  temporalTimeZone?: string | null;
+  temporalOffsetMinutes?: number | null;
   calendar: string | null;
   numberingSystem: string | null;
+}
+
+export interface NavigatorIdentityInfo {
+  platform: string;
+  vendor: string;
+  productSub: string;
+  oscpu: string | null;
+  buildID: string | null;
+}
+
+export interface CrossIntlInfo {
+  dateTimeFormat: string | null;
+  numberFormat: string | null;
+  collator: string | null;
+  pluralRules: string | null;
+  relativeTimeFormat: string | null;
+  listFormat: string | null;
+  segmenter?: string | null;
+  durationFormat?: string | null;
+}
+
+export interface IntlBuildInfo {
+  supportedTimeZonesCount: number | null;
+  hasEuropeKyiv: boolean | null;
+  displayNameUs: string | null;
+  datePartsCount: number | null;
+  timeZoneNameLong: string | null;
+  dateToLocaleMatch?: boolean | null;
 }
 
 export interface LieDetectionSubmission {
@@ -105,8 +183,12 @@ export interface LieDetectionSubmission {
   prototypes: PrototypeTamperPayload;
   userAgentData: HighEntropyUaData;
   intl: IntlInfo;
+  intlBuild?: IntlBuildInfo;
   navigatorUserAgent: string;
   navigatorLanguages: string[];
+  navigatorIdentity?: NavigatorIdentityInfo;
+  crossIntl?: CrossIntlInfo;
+  clockOriginDriftMs?: number | null;
   /** id фічі рушія → чи доступна (перевірка версії ядра). */
   versionFeatures?: Record<string, boolean>;
 }

@@ -3,6 +3,7 @@ import { SESSION_COOKIE_NAME, verifySessionToken } from "@/lib/auth";
 
 const PUBLIC_PATHS = new Set([
   "/login",
+  "/sw-probe.js",
   "/api/health",
   "/api/auth/login",
   "/api/auth/logout",

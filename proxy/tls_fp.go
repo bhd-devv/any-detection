@@ -15,15 +15,30 @@ import (
 )
 
 type TLSFingerprint struct {
-	JA3             string
-	JA3Text         string
-	JA4             string
-	JA4Raw          string
-	ALPN            string
-	TLSVersion      string
-	HasGREASE       bool
-	CiphersCount    int
-	ExtensionsCount int
+	JA3                string
+	JA3Text            string
+	JA4                string
+	JA4Raw             string
+	RawExtsOrderHex    string
+	ALPN               string
+	TLSVersion         string
+	HasGREASE          bool
+	CiphersCount       int
+	ExtensionsCount    int
+	SupportedGroupsHex string
+	CertCompAlgs       string
+	HasECH             bool
+	HasPQKeyExchange   bool
+	KeyShareGroupsHex  string
+	KeyShareTotalLen   int
+	HasPQKeyShare      bool
+	HasPadding         bool
+	SessionIDLen       int
+	HasSessionTicket   bool
+	HasPSK             bool
+	HasEarlyData       bool
+	PSKModesHex        string
+	QuicTransportRaw   []byte
 }
 
 type prefixConn struct {
@@ -184,10 +199,22 @@ func parseClientHelloRecord(data []byte) *TLSFingerprint {
 
 	var extensions []uint16
 	var curves []uint16
+	var keyShareGroups []uint16
 	var pointFormats []uint8
 	var sigAlgs []uint16
 	var supportedVersions []uint16
+	var certCompAlgs []uint16
+	var pskModes []uint8
+	var quicTransportRaw []byte
 	hasSNI := false
+	hasECH := false
+	hasPQKeyExchange := false
+	hasPQKeyShare := false
+	hasPadding := false
+	keyShareTotalLen := 0
+	hasSessionTicket := false
+	hasPSK := false
+	hasEarlyData := false
 	alpn := ""
 
 	if pos+2 <= len(data) {
@@ -227,6 +254,9 @@ func parseClientHelloRecord(data []byte) *TLSFingerprint {
 								hasGREASE = true
 							} else {
 								curves = append(curves, g)
+								if g == 0x11ec || g == 0x6399 {
+									hasPQKeyExchange = true
+								}
 							}
 						}
 					}
@@ -264,6 +294,32 @@ func parseClientHelloRecord(data []byte) *TLSFingerprint {
 						}
 					}
 				}
+			case 0x0015: // padding
+				hasPadding = true
+			case 0x001b: // compress_certificate
+				if len(extData) >= 1 {
+					l := int(extData[0])
+					if 1+l <= len(extData) {
+						for i := 1; i+1 < 1+l; i += 2 {
+							certCompAlgs = append(certCompAlgs, binary.BigEndian.Uint16(extData[i:i+2]))
+						}
+					}
+				}
+			case 0x0023: // session_ticket
+				hasSessionTicket = true
+			case 0x0029: // pre_shared_key
+				hasPSK = true
+			case 0x002a: // early_data
+				hasEarlyData = true
+			case 0x002d: // psk_key_exchange_modes
+				if len(extData) >= 1 {
+					l := int(extData[0])
+					if 1+l <= len(extData) {
+						for i := 1; i < 1+l; i++ {
+							pskModes = append(pskModes, extData[i])
+						}
+					}
+				}
 			case 0x002b: // supported_versions
 				if len(extData) >= 1 {
 					l := int(extData[0])
@@ -278,6 +334,36 @@ func parseClientHelloRecord(data []byte) *TLSFingerprint {
 						}
 					}
 				}
+			case 0x0033: // key_share
+				if len(extData) >= 2 {
+					l := int(binary.BigEndian.Uint16(extData[0:2]))
+					if 2+l <= len(extData) {
+						kpos := 2
+						kend := 2 + l
+						for kpos+4 <= kend {
+							grp := binary.BigEndian.Uint16(extData[kpos : kpos+2])
+							klen := int(binary.BigEndian.Uint16(extData[kpos+2 : kpos+4]))
+							kpos += 4
+							if kpos+klen > kend {
+								break
+							}
+							kpos += klen
+							if isGREASE(grp) {
+								hasGREASE = true
+							} else {
+								keyShareGroups = append(keyShareGroups, grp)
+								keyShareTotalLen += klen
+								if (grp == 0x11ec || grp == 0x6399) && klen >= 1000 {
+									hasPQKeyShare = true
+								}
+							}
+						}
+					}
+				}
+			case 0x0039: // quic_transport_parameters
+				quicTransportRaw = append([]byte(nil), extData...)
+			case 0xfe0d: // encrypted_client_hello
+				hasECH = true
 			}
 		}
 	}
@@ -360,16 +446,51 @@ func parseClientHelloRecord(data []byte) *TLSFingerprint {
 	ja4 := fmt.Sprintf("%s_%s_%s", ja4Prefix, cipherHash12, extHash12)
 	ja4Raw := fmt.Sprintf("%s_%s_%s", ja4Prefix, strings.Join(sortedCiphers, ","), extInput)
 
+	groupsHex := make([]string, 0, len(curves))
+	for _, g := range curves {
+		groupsHex = append(groupsHex, fmt.Sprintf("%04x", g))
+	}
+
+	ksGroupsHex := make([]string, 0, len(keyShareGroups))
+	for _, g := range keyShareGroups {
+		ksGroupsHex = append(ksGroupsHex, fmt.Sprintf("%04x", g))
+	}
+
+	rawExtsHex := make([]string, 0, len(extensions))
+	for _, e := range extensions {
+		rawExtsHex = append(rawExtsHex, fmt.Sprintf("%04x", e))
+	}
+
+	pskModesHexParts := make([]string, 0, len(pskModes))
+	for _, m := range pskModes {
+		pskModesHexParts = append(pskModesHexParts, fmt.Sprintf("%02x", m))
+	}
+
 	return &TLSFingerprint{
-		JA3:             ja3Hash,
-		JA3Text:         ja3Text,
-		JA4:             ja4,
-		JA4Raw:          ja4Raw,
-		ALPN:            alpn,
-		TLSVersion:      tlsVersionLabel(verCode),
-		HasGREASE:       hasGREASE,
-		CiphersCount:    len(ciphers),
-		ExtensionsCount: len(extensions),
+		JA3:                ja3Hash,
+		JA3Text:            ja3Text,
+		JA4:                ja4,
+		JA4Raw:             ja4Raw,
+		RawExtsOrderHex:    strings.Join(rawExtsHex, ","),
+		ALPN:               alpn,
+		TLSVersion:         tlsVersionLabel(verCode),
+		HasGREASE:          hasGREASE,
+		CiphersCount:       len(ciphers),
+		ExtensionsCount:    len(extensions),
+		SupportedGroupsHex: strings.Join(groupsHex, ","),
+		CertCompAlgs:       joinUint16Dec(certCompAlgs, ","),
+		HasECH:             hasECH,
+		HasPQKeyExchange:   hasPQKeyExchange,
+		KeyShareGroupsHex:  strings.Join(ksGroupsHex, ","),
+		KeyShareTotalLen:   keyShareTotalLen,
+		HasPQKeyShare:      hasPQKeyShare,
+		HasPadding:         hasPadding,
+		SessionIDLen:       sidLen,
+		HasSessionTicket:   hasSessionTicket,
+		HasPSK:             hasPSK,
+		HasEarlyData:       hasEarlyData,
+		PSKModesHex:        strings.Join(pskModesHexParts, ","),
+		QuicTransportRaw:   quicTransportRaw,
 	}
 }
 

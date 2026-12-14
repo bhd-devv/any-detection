@@ -5,7 +5,9 @@ import type {
   AudioProbeData,
   CanvasProbeData,
   CssSystemStylesProbeData,
+  EmojiProbeData,
   FontsRectsProbeData,
+  FormControlsProbeData,
   HardwareSubmission,
   KeyboardLayoutProbeData,
   MediaCodecsProbeData,
@@ -24,10 +26,67 @@ interface WebGpuAdapterInfo {
   isFallbackAdapter?: boolean;
 }
 
+interface WebGpuLimitsLike {
+  maxTextureDimension2D?: number;
+  maxBufferSize?: number;
+  maxStorageBufferBindingSize?: number;
+  maxBindGroups?: number;
+  maxComputeWorkgroupSizeX?: number;
+  maxColorAttachments?: number;
+  minUniformBufferOffsetAlignment?: number;
+}
+
+interface WebGpuBufferLike {
+  getMappedRange?: () => ArrayBuffer;
+  unmap?: () => void;
+  destroy?: () => void;
+}
+
+interface WebGpuCommandEncoderLike {
+  beginComputePass: () => {
+    setPipeline: (p: unknown) => void;
+    setBindGroup: (idx: number, bg: unknown) => void;
+    dispatchWorkgroups: (x: number) => void;
+    end: () => void;
+  };
+  copyBufferToBuffer: (
+    src: WebGpuBufferLike,
+    srcOffset: number,
+    dst: WebGpuBufferLike,
+    dstOffset: number,
+    size: number,
+  ) => void;
+  finish: () => unknown;
+}
+
+interface WebGpuDeviceLike {
+  createShaderModule: (desc: { code: string }) => unknown;
+  createBuffer: (desc: { size: number; usage: number }) => WebGpuBufferLike;
+  createComputePipeline: (desc: {
+    layout: string;
+    compute: { module: unknown; entryPoint: string };
+  }) => { getBindGroupLayout: (idx: number) => unknown };
+  createBindGroup: (desc: {
+    layout: unknown;
+    entries: Array<{ binding: number; resource: { buffer: WebGpuBufferLike } }>;
+  }) => unknown;
+  createCommandEncoder: () => WebGpuCommandEncoderLike;
+  queue: { submit: (cmds: unknown[]) => void };
+  destroy?: () => void;
+}
+
 interface WebGpuAdapterLike {
   info?: WebGpuAdapterInfo;
   isFallbackAdapter?: boolean;
+  features?: Iterable<string>;
+  limits?: WebGpuLimitsLike;
   requestAdapterInfo?: () => Promise<WebGpuAdapterInfo>;
+  requestDevice?: () => Promise<WebGpuDeviceLike | null>;
+}
+
+interface ScreenWithAvailPos extends Screen {
+  availTop?: number;
+  availLeft?: number;
 }
 
 interface NavigatorWithHardware extends Navigator {
@@ -37,6 +96,7 @@ interface NavigatorWithHardware extends Navigator {
   };
   gpu?: {
     requestAdapter?: () => Promise<WebGpuAdapterLike | null>;
+    getPreferredCanvasFormat?: () => string;
   };
 }
 
@@ -169,6 +229,82 @@ function collectCanvasProbe(): CanvasProbeData {
       solidDataUrlStable = sUrl1 === sUrl2;
     }
 
+    // Blank-space clearRect trap (16x16 must stay RGBA [0,0,0,0])
+    let clearRectNoisePixels = 0;
+    try {
+      const blank = document.createElement("canvas");
+      blank.width = 16;
+      blank.height = 16;
+      const bCtx = blank.getContext("2d", { willReadFrequently: true });
+      if (bCtx) {
+        bCtx.clearRect(0, 0, 16, 16);
+        const bData = bCtx.getImageData(0, 0, 16, 16).data;
+        for (let i = 0; i < bData.length; i += 4) {
+          if (bData[i] !== 0 || bData[i + 1] !== 0 || bData[i + 2] !== 0 || bData[i + 3] !== 0) {
+            clearRectNoisePixels += 1;
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+
+    // Known-pixel putImageData -> getImageData trap (no antialiasing/compositing involved)
+    let putImageDataDiffPixels = 0;
+    let isPointInPathValid: boolean | null = null;
+    try {
+      const known = document.createElement("canvas");
+      known.width = 16;
+      known.height = 16;
+      const kCtx = known.getContext("2d", { willReadFrequently: true });
+      if (kCtx) {
+        const img = kCtx.createImageData(16, 16);
+        for (let y = 0; y < 16; y += 1) {
+          for (let x = 0; x < 16; x += 1) {
+            const idx = (y * 16 + x) * 4;
+            img.data[idx] = (x * 17 + y * 31) % 256;
+            img.data[idx + 1] = (x * 29 + y * 13) % 256;
+            img.data[idx + 2] = (x * 7 + y * 43) % 256;
+            img.data[idx + 3] = 255;
+          }
+        }
+        kCtx.putImageData(img, 0, 0);
+        const out = kCtx.getImageData(0, 0, 16, 16).data;
+        for (let i = 0; i < img.data.length; i += 4) {
+          if (
+            out[i] !== img.data[i] ||
+            out[i + 1] !== img.data[i + 1] ||
+            out[i + 2] !== img.data[i + 2] ||
+            out[i + 3] !== img.data[i + 3]
+          ) {
+            putImageDataDiffPixels += 1;
+          }
+        }
+
+        kCtx.beginPath();
+        kCtx.rect(10, 10, 20, 20);
+        const inside1 = kCtx.isPointInPath(20, 20);
+        const outside1 = kCtx.isPointInPath(5, 5);
+        const inside2 = kCtx.isPointInPath(20, 20);
+        isPointInPathValid = inside1 === true && inside2 === true && outside1 === false;
+      }
+    } catch {
+      // ignore
+    }
+
+    let colorSpace: string | null = null;
+    try {
+      const p3Canvas = document.createElement("canvas");
+      const p3Ctx = p3Canvas.getContext("2d", { colorSpace: "display-p3" }) as
+        | (CanvasRenderingContext2D & {
+            getContextAttributes?: () => { colorSpace?: string };
+          })
+        | null;
+      colorSpace = p3Ctx?.getContextAttributes?.()?.colorSpace ?? null;
+    } catch {
+      colorSpace = null;
+    }
+
     return {
       supported: true,
       complexHash1,
@@ -179,6 +315,10 @@ function collectCanvasProbe(): CanvasProbeData {
       solidColorNoisePixels,
       solidColorTotalPixels,
       solidDataUrlStable,
+      clearRectNoisePixels,
+      putImageDataDiffPixels,
+      isPointInPathValid,
+      colorSpace,
     };
   } catch (error) {
     return {
@@ -210,6 +350,500 @@ function formatShaderPrecision(
   }
 }
 
+function readUnmaskedFromGl(gl: WebGLRenderingContext | null): {
+  vendor: string | null;
+  renderer: string | null;
+} {
+  if (!gl) return { vendor: null, renderer: null };
+  try {
+    const ext = gl.getExtension("WEBGL_debug_renderer_info");
+    if (!ext) return { vendor: null, renderer: null };
+    return {
+      vendor: String(gl.getParameter(ext.UNMASKED_VENDOR_WEBGL) ?? "") || null,
+      renderer: String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) ?? "") || null,
+    };
+  } catch {
+    return { vendor: null, renderer: null };
+  }
+}
+
+function renderWebGlSceneOnce(): {
+  readPixelsHash: string;
+  dataUrlHash: string;
+  dataUrl: string;
+  pixels: Uint8Array;
+  nonEmpty: boolean;
+} | null {
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = 64;
+    canvas.height = 64;
+    const gl = (canvas.getContext("webgl", { preserveDrawingBuffer: true, antialias: false }) ||
+      canvas.getContext("experimental-webgl", { preserveDrawingBuffer: true, antialias: false })) as WebGLRenderingContext | null;
+    if (!gl) return null;
+
+    const vsSrc =
+      "attribute vec2 aPos; attribute vec3 aCol; varying vec3 vCol; void main(){ gl_Position=vec4(aPos,0.0,1.0); vCol=aCol; }";
+    const fsSrc =
+      "precision mediump float; varying vec3 vCol; void main(){ gl_FragColor=vec4(vCol,1.0); }";
+
+    const compile = (type: number, src: string) => {
+      const sh = gl.createShader(type);
+      if (!sh) return null;
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      return gl.getShaderParameter(sh, gl.COMPILE_STATUS) ? sh : null;
+    };
+    const vs = compile(gl.VERTEX_SHADER, vsSrc);
+    const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) return null;
+    const prog = gl.createProgram();
+    if (!prog) return null;
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return null;
+    gl.useProgram(prog);
+
+    const data = new Float32Array([
+      -0.8, -0.7, 1.0, 0.2, 0.1,
+       0.8, -0.6, 0.1, 0.9, 0.3,
+       0.0,  0.85, 0.2, 0.4, 1.0,
+    ]);
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+
+    const aPos = gl.getAttribLocation(prog, "aPos");
+    const aCol = gl.getAttribLocation(prog, "aCol");
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 20, 0);
+    gl.enableVertexAttribArray(aCol);
+    gl.vertexAttribPointer(aCol, 3, gl.FLOAT, false, 20, 8);
+
+    gl.viewport(0, 0, 64, 64);
+    gl.clearColor(0.05, 0.08, 0.12, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.finish();
+
+    const pixels = new Uint8Array(64 * 64 * 4);
+    gl.readPixels(0, 0, 64, 64, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    const first = pixels[0] ?? 0;
+    let nonEmpty = false;
+    for (let i = 4; i < pixels.length; i += 4) {
+      if (pixels[i] !== first || pixels[i + 1] !== pixels[1] || pixels[i + 2] !== pixels[2]) {
+        nonEmpty = true;
+        break;
+      }
+    }
+    const readPixelsHash = fnv1aHex(pixels);
+    const dataUrl = canvas.toDataURL("image/png");
+    const dataUrlHash = hashStringHex(dataUrl);
+    return { readPixelsHash, dataUrlHash, dataUrl, pixels, nonEmpty };
+  } catch {
+    return null;
+  }
+}
+
+async function compareWebGlReadPixelsToDataUrl(
+  glPixels: Uint8Array,
+  dataUrl: string,
+  width: number,
+  height: number,
+): Promise<{ diffCount: number; maxDelta: number } | null> {
+  if (typeof document === "undefined" || typeof Image === "undefined") return null;
+  try {
+    const img = new Image();
+    await Promise.race([
+      new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error("webgl_dataurl_decode"));
+        img.src = dataUrl;
+      }),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout")), 1500)),
+    ]);
+    const c2 = document.createElement("canvas");
+    c2.width = width;
+    c2.height = height;
+    const ctx2 = c2.getContext("2d", { willReadFrequently: true });
+    if (!ctx2) return null;
+    ctx2.drawImage(img, 0, 0);
+    const p2 = ctx2.getImageData(0, 0, width, height).data;
+
+    let diffCount = 0;
+    let maxDelta = 0;
+    for (let y = 0; y < height; y += 1) {
+      const glRow = height - 1 - y;
+      for (let x = 0; x < width; x += 1) {
+        const cIdx = (y * width + x) * 4;
+        const gIdx = (glRow * width + x) * 4;
+        const d = Math.max(
+          Math.abs((p2[cIdx] ?? 0) - (glPixels[gIdx] ?? 0)),
+          Math.abs((p2[cIdx + 1] ?? 0) - (glPixels[gIdx + 1] ?? 0)),
+          Math.abs((p2[cIdx + 2] ?? 0) - (glPixels[gIdx + 2] ?? 0)),
+          Math.abs((p2[cIdx + 3] ?? 0) - (glPixels[gIdx + 3] ?? 0)),
+        );
+        if (d > 0) {
+          diffCount += 1;
+          if (d > maxDelta) maxDelta = d;
+        }
+      }
+    }
+    return { diffCount, maxDelta };
+  } catch {
+    return null;
+  }
+}
+
+async function probeWorkerWebGlReadPixels(): Promise<{
+  hash: string | null;
+  nonEmpty: boolean;
+  error?: string;
+}> {
+  if (typeof Worker === "undefined" || typeof OffscreenCanvas === "undefined") {
+    return { hash: null, nonEmpty: false, error: "OffscreenCanvas / Worker недоступні" };
+  }
+  const source = `
+    (() => {
+      try {
+        const oc = new OffscreenCanvas(64, 64);
+        const gl = oc.getContext("webgl", { preserveDrawingBuffer: true, antialias: false });
+        if (!gl) { postMessage({ hash: null, nonEmpty: false, error: "webgl unavailable" }); return; }
+        const vsSrc = "attribute vec2 aPos; attribute vec3 aCol; varying vec3 vCol; void main(){ gl_Position=vec4(aPos,0.0,1.0); vCol=aCol; }";
+        const fsSrc = "precision mediump float; varying vec3 vCol; void main(){ gl_FragColor=vec4(vCol,1.0); }";
+        const compile = (t, s) => { const sh = gl.createShader(t); if (!sh) return null; gl.shaderSource(sh, s); gl.compileShader(sh); return gl.getShaderParameter(sh, gl.COMPILE_STATUS) ? sh : null; };
+        const vs = compile(gl.VERTEX_SHADER, vsSrc);
+        const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+        if (!vs || !fs) { postMessage({ hash: null, nonEmpty: false, error: "shader error" }); return; }
+        const prog = gl.createProgram();
+        gl.attachShader(prog, vs); gl.attachShader(prog, fs); gl.linkProgram(prog);
+        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) { postMessage({ hash: null, nonEmpty: false, error: "link error" }); return; }
+        gl.useProgram(prog);
+        const data = new Float32Array([-0.8,-0.7,1,0.2,0.1, 0.8,-0.6,0.1,0.9,0.3, 0,0.85,0.2,0.4,1]);
+        const buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+        const aPos = gl.getAttribLocation(prog, "aPos"), aCol = gl.getAttribLocation(prog, "aCol");
+        gl.enableVertexAttribArray(aPos); gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 20, 0);
+        gl.enableVertexAttribArray(aCol); gl.vertexAttribPointer(aCol, 3, gl.FLOAT, false, 20, 8);
+        gl.viewport(0,0,64,64); gl.clearColor(0.05,0.08,0.12,1); gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.drawArrays(gl.TRIANGLES, 0, 3); gl.finish();
+        const px = new Uint8Array(64*64*4);
+        gl.readPixels(0,0,64,64,gl.RGBA,gl.UNSIGNED_BYTE,px);
+        const first = px[0] || 0;
+        let nonEmpty = false;
+        for (let i=4;i<px.length;i+=4) {
+          if (px[i] !== first || px[i+1] !== px[1] || px[i+2] !== px[2]) { nonEmpty = true; break; }
+        }
+        let h = 0x811c9dc5;
+        for (let i=0;i<px.length;i++) { h ^= px[i]; h = Math.imul(h, 0x01000193) >>> 0; }
+        postMessage({ hash: h.toString(16).padStart(8,"0"), nonEmpty });
+      } catch (e) {
+        postMessage({ hash: null, nonEmpty: false, error: String(e) });
+      }
+    })();
+  `;
+  const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+  let worker: Worker | null = null;
+  try {
+    worker = new Worker(url);
+    return await new Promise((resolve) => {
+      const timer = setTimeout(() => resolve({ hash: null, nonEmpty: false, error: "timeout" }), 2000);
+      worker!.onmessage = (e: MessageEvent) => {
+        clearTimeout(timer);
+        const d = (e.data ?? {}) as { hash?: string | null; nonEmpty?: boolean; error?: string };
+        resolve({ hash: d.hash ?? null, nonEmpty: Boolean(d.nonEmpty), error: d.error });
+      };
+      worker!.onerror = () => {
+        clearTimeout(timer);
+        resolve({ hash: null, nonEmpty: false, error: "worker error" });
+      };
+    });
+  } catch (e) {
+    return { hash: null, nonEmpty: false, error: e instanceof Error ? e.message : "worker error" };
+  } finally {
+    try { worker?.terminate(); } catch {}
+    URL.revokeObjectURL(url);
+  }
+}
+
+function readWebGpuLimits(limits: WebGpuLimitsLike | undefined) {
+  if (!limits) return null;
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : null);
+  return {
+    maxTextureDimension2D: num(limits.maxTextureDimension2D),
+    maxBufferSize: num(limits.maxBufferSize),
+    maxStorageBufferBindingSize: num(limits.maxStorageBufferBindingSize),
+    maxBindGroups: num(limits.maxBindGroups),
+    maxComputeWorkgroupSizeX: num(limits.maxComputeWorkgroupSizeX),
+    maxColorAttachments: num(limits.maxColorAttachments),
+    minUniformBufferOffsetAlignment: num(limits.minUniformBufferOffsetAlignment),
+  };
+}
+
+async function probeWebGpuCompute(
+  adapter: WebGpuAdapterLike,
+): Promise<{
+  supported: boolean;
+  passed: boolean;
+  firstElement: number | null;
+  lastElement: number | null;
+  durationMs: number | null;
+  error?: string;
+}> {
+  if (typeof adapter.requestDevice !== "function") {
+    return {
+      supported: false,
+      passed: false,
+      firstElement: null,
+      lastElement: null,
+      durationMs: null,
+      error: "adapter.requestDevice unavailable",
+    };
+  }
+  const t0 = performance.now();
+  let device: WebGpuDeviceLike | null = null;
+  let storageBuf: WebGpuBufferLike | null = null;
+  let stagingBuf: WebGpuBufferLike | null = null;
+  try {
+    device = await Promise.race([
+      adapter.requestDevice(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+    ]);
+    if (!device) {
+      return {
+        supported: true,
+        passed: false,
+        firstElement: null,
+        lastElement: null,
+        durationMs: Number((performance.now() - t0).toFixed(2)),
+        error: "requestDevice returned null or timed out",
+      };
+    }
+
+    const gpuUsage = (globalThis as { GPUBufferUsage?: Record<string, number> })
+      .GPUBufferUsage;
+    const gpuMapMode = (globalThis as { GPUMapMode?: Record<string, number> })
+      .GPUMapMode;
+    const USAGE_STORAGE = gpuUsage?.STORAGE ?? 0x80;
+    const USAGE_COPY_SRC = gpuUsage?.COPY_SRC ?? 0x04;
+    const USAGE_COPY_DST = gpuUsage?.COPY_DST ?? 0x08;
+    const USAGE_MAP_READ = gpuUsage?.MAP_READ ?? 0x01;
+    const MAP_READ_MODE = gpuMapMode?.READ ?? 0x01;
+
+    const count = 64;
+    const byteSize = count * 4;
+    const shaderModule = device.createShaderModule({
+      code: `@group(0) @binding(0) var<storage, read_write> out: array<f32>;
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+  if (id.x < 64u) {
+    out[id.x] = f32(id.x * 7u + 3u);
+  }
+}`,
+    });
+
+    storageBuf = device.createBuffer({
+      size: byteSize,
+      usage: USAGE_STORAGE | USAGE_COPY_SRC,
+    });
+    stagingBuf = device.createBuffer({
+      size: byteSize,
+      usage: USAGE_MAP_READ | USAGE_COPY_DST,
+    });
+    const pipeline = device.createComputePipeline({
+      layout: "auto",
+      compute: { module: shaderModule, entryPoint: "main" },
+    });
+    const bindGroup = device.createBindGroup({
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [{ binding: 0, resource: { buffer: storageBuf } }],
+    });
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.dispatchWorkgroups(1);
+    pass.end();
+    encoder.copyBufferToBuffer(storageBuf, 0, stagingBuf, 0, byteSize);
+    device.queue.submit([encoder.finish()]);
+
+    const mapAsyncFn = (
+      stagingBuf as WebGpuBufferLike & {
+        mapAsync?: (mode: number) => Promise<void>;
+      }
+    ).mapAsync;
+    if (typeof mapAsyncFn !== "function" || typeof stagingBuf.getMappedRange !== "function") {
+      return {
+        supported: true,
+        passed: false,
+        firstElement: null,
+        lastElement: null,
+        durationMs: Number((performance.now() - t0).toFixed(2)),
+        error: "GPUBuffer.mapAsync unavailable",
+      };
+    }
+
+    await Promise.race([
+      mapAsyncFn.call(stagingBuf, MAP_READ_MODE),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("WebGPU mapAsync timeout")), 1500),
+      ),
+    ]);
+    const view = new Float32Array(stagingBuf.getMappedRange().slice(0));
+    stagingBuf.unmap?.();
+    const firstElement = Number.isFinite(view[0]) ? view[0] : null;
+    const lastElement = Number.isFinite(view[63]) ? view[63] : null;
+    const passed = firstElement === 3 && lastElement === 444;
+    return {
+      supported: true,
+      passed,
+      firstElement,
+      lastElement,
+      durationMs: Number((performance.now() - t0).toFixed(2)),
+    };
+  } catch (err) {
+    return {
+      supported: true,
+      passed: false,
+      firstElement: null,
+      lastElement: null,
+      durationMs: Number((performance.now() - t0).toFixed(2)),
+      error: err instanceof Error ? err.message : "WebGPU compute error",
+    };
+  } finally {
+    try {
+      storageBuf?.destroy?.();
+      stagingBuf?.destroy?.();
+      device?.destroy?.();
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+}
+
+async function probeWorkerWebGpu(): Promise<{
+  vendor: string | null;
+  architecture: string | null;
+  available: boolean;
+  featuresCount: number | null;
+  preferredCanvasFormat: string | null;
+  limits: ReturnType<typeof readWebGpuLimits>;
+}> {
+  if (typeof Worker === "undefined") {
+    return {
+      vendor: null,
+      architecture: null,
+      available: false,
+      featuresCount: null,
+      preferredCanvasFormat: null,
+      limits: null,
+    };
+  }
+  const source = `
+    (async () => {
+      try {
+        if (!self.navigator || !self.navigator.gpu || typeof self.navigator.gpu.requestAdapter !== "function") {
+          postMessage({ available: false, vendor: null, architecture: null, featuresCount: null, preferredCanvasFormat: null, limits: null });
+          return;
+        }
+        const preferredCanvasFormat = typeof self.navigator.gpu.getPreferredCanvasFormat === "function"
+          ? self.navigator.gpu.getPreferredCanvasFormat()
+          : null;
+        const adapter = await self.navigator.gpu.requestAdapter();
+        if (!adapter) {
+          postMessage({ available: false, vendor: null, architecture: null, featuresCount: null, preferredCanvasFormat, limits: null });
+          return;
+        }
+        const info = adapter.info || {};
+        const l = adapter.limits || {};
+        postMessage({
+          available: true,
+          vendor: info.vendor || null,
+          architecture: info.architecture || null,
+          featuresCount: adapter.features ? adapter.features.size : null,
+          preferredCanvasFormat,
+          limits: {
+            maxTextureDimension2D: typeof l.maxTextureDimension2D === "number" ? l.maxTextureDimension2D : null,
+            maxBufferSize: typeof l.maxBufferSize === "number" ? l.maxBufferSize : null,
+            maxStorageBufferBindingSize: typeof l.maxStorageBufferBindingSize === "number" ? l.maxStorageBufferBindingSize : null,
+            maxBindGroups: typeof l.maxBindGroups === "number" ? l.maxBindGroups : null,
+            maxComputeWorkgroupSizeX: typeof l.maxComputeWorkgroupSizeX === "number" ? l.maxComputeWorkgroupSizeX : null,
+            maxColorAttachments: typeof l.maxColorAttachments === "number" ? l.maxColorAttachments : null,
+            minUniformBufferOffsetAlignment: typeof l.minUniformBufferOffsetAlignment === "number" ? l.minUniformBufferOffsetAlignment : null,
+          }
+        });
+      } catch (e) {
+        postMessage({ available: false, vendor: null, architecture: null, featuresCount: null, preferredCanvasFormat: null, limits: null });
+      }
+    })();
+  `;
+  const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+  let worker: Worker | null = null;
+  try {
+    worker = new Worker(url);
+    return await new Promise((resolve) => {
+      const timer = setTimeout(
+        () =>
+          resolve({
+            available: false,
+            vendor: null,
+            architecture: null,
+            featuresCount: null,
+            preferredCanvasFormat: null,
+            limits: null,
+          }),
+        1500,
+      );
+      worker!.onmessage = (e: MessageEvent) => {
+        clearTimeout(timer);
+        const d = (e.data ?? {}) as {
+          available?: boolean;
+          vendor?: string | null;
+          architecture?: string | null;
+          featuresCount?: number | null;
+          preferredCanvasFormat?: string | null;
+          limits?: ReturnType<typeof readWebGpuLimits>;
+        };
+        resolve({
+          available: Boolean(d.available),
+          vendor: d.vendor ?? null,
+          architecture: d.architecture ?? null,
+          featuresCount: typeof d.featuresCount === "number" ? d.featuresCount : null,
+          preferredCanvasFormat: typeof d.preferredCanvasFormat === "string" ? d.preferredCanvasFormat : null,
+          limits: d.limits ?? null,
+        });
+      };
+      worker!.onerror = () => {
+        clearTimeout(timer);
+        resolve({
+          available: false,
+          vendor: null,
+          architecture: null,
+          featuresCount: null,
+          preferredCanvasFormat: null,
+          limits: null,
+        });
+      };
+    });
+  } catch {
+    return {
+      available: false,
+      vendor: null,
+      architecture: null,
+      featuresCount: null,
+      preferredCanvasFormat: null,
+      limits: null,
+    };
+  } finally {
+    try {
+      worker?.terminate();
+    } catch {
+      // ignore
+    }
+    URL.revokeObjectURL(url);
+  }
+}
+
 async function collectWebGlGpuProbe(): Promise<WebGlGpuProbeData> {
   const c1 = document.createElement("canvas");
   const c2 = document.createElement("canvas");
@@ -230,6 +864,14 @@ async function collectWebGlGpuProbe(): Promise<WebGlGpuProbeData> {
     gl2 = null;
   }
 
+  const gl1Unmasked = readUnmaskedFromGl(gl1);
+  const gl2Unmasked = readUnmaskedFromGl(gl2 as unknown as WebGLRenderingContext | null);
+  const gl1Gl2Mismatch = Boolean(
+    gl1Unmasked.renderer &&
+      gl2Unmasked.renderer &&
+      gl1Unmasked.renderer !== gl2Unmasked.renderer,
+  );
+
   const activeGl = (gl2 as unknown as WebGLRenderingContext | null) ?? gl1;
 
   let vendor: string | null = null;
@@ -238,11 +880,17 @@ async function collectWebGlGpuProbe(): Promise<WebGlGpuProbeData> {
   let unmaskedRenderer: string | null = null;
   let extensionsCount = 0;
   let sampleExtensions: string[] = [];
+  let compressedTextureFormats: string[] = [];
   let maxTextureSize: number | null = null;
   let maxRenderbufferSize: number | null = null;
   let maxViewportDims: [number, number] | null = null;
   let maxVertexAttribs: number | null = null;
   let maxCombinedTextureUnits: number | null = null;
+  let maxSamples: number | null = null;
+  let aliasedLineWidthRange: [number, number] | null = null;
+  let maxAnisotropy: number | null = null;
+  let maxCubeMapTextureSize: number | null = null;
+  let maxColorAttachments: number | null = null;
   let shaderPrecision = {
     vertexHighFloat: null as string | null,
     fragmentHighFloat: null as string | null,
@@ -267,6 +915,41 @@ async function collectWebGlGpuProbe(): Promise<WebGlGpuProbeData> {
       const exts = activeGl.getSupportedExtensions() ?? [];
       extensionsCount = exts.length;
       sampleExtensions = exts.slice(0, 8);
+      compressedTextureFormats = exts.filter((e) =>
+        /compressed_texture|s3tc|astc|etc|bptc|rgtc|pvrtc/i.test(e),
+      );
+      if (gl2) {
+        const samples = gl2.getParameter(gl2.MAX_SAMPLES);
+        maxSamples = typeof samples === "number" ? samples : null;
+      }
+      const lineRange = activeGl.getParameter(activeGl.ALIASED_LINE_WIDTH_RANGE);
+      if (lineRange && typeof lineRange[0] === "number" && typeof lineRange[1] === "number") {
+        aliasedLineWidthRange = [lineRange[0], lineRange[1]];
+      }
+      const anisoExt =
+        activeGl.getExtension("EXT_texture_filter_anisotropic") ||
+        activeGl.getExtension("MOZ_EXT_texture_filter_anisotropic") ||
+        activeGl.getExtension("WEBKIT_EXT_texture_filter_anisotropic");
+      if (anisoExt) {
+        const aniso = activeGl.getParameter(
+          anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT,
+        );
+        maxAnisotropy = typeof aniso === "number" ? aniso : null;
+      }
+      const cubeSize = activeGl.getParameter(activeGl.MAX_CUBE_MAP_TEXTURE_SIZE);
+      maxCubeMapTextureSize = typeof cubeSize === "number" ? cubeSize : null;
+      if (gl2) {
+        const colorAtt = gl2.getParameter(gl2.MAX_COLOR_ATTACHMENTS);
+        maxColorAttachments = typeof colorAtt === "number" ? colorAtt : null;
+      } else {
+        const drawBufExt = activeGl.getExtension("WEBGL_draw_buffers");
+        if (drawBufExt) {
+          const colorAtt = activeGl.getParameter(
+            drawBufExt.MAX_COLOR_ATTACHMENTS_WEBGL,
+          );
+          maxColorAttachments = typeof colorAtt === "number" ? colorAtt : null;
+        }
+      }
 
       const texSize = activeGl.getParameter(activeGl.MAX_TEXTURE_SIZE);
       maxTextureSize = typeof texSize === "number" ? texSize : null;
@@ -305,7 +988,7 @@ async function collectWebGlGpuProbe(): Promise<WebGlGpuProbeData> {
     }
   }
 
-  // WebGPU
+  // WebGPU (Main + Worker cross-check)
   const nav = navigator as NavigatorWithHardware;
   const webgpuSupported = typeof nav.gpu?.requestAdapter === "function";
   let webgpu: WebGlGpuProbeData["webgpu"] = {
@@ -316,25 +999,62 @@ async function collectWebGlGpuProbe(): Promise<WebGlGpuProbeData> {
     device: null,
     description: null,
     isFallbackAdapter: null,
+    features: [],
+    maxTextureDimension2D: null,
+    workerVendor: null,
+    workerArchitecture: null,
+    workerMismatch: false,
   };
 
   if (webgpuSupported && nav.gpu?.requestAdapter) {
     try {
-      const adapter = await Promise.race([
-        nav.gpu.requestAdapter(),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+      const [adapter, workerGpu] = await Promise.all([
+        Promise.race([
+          nav.gpu.requestAdapter(),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+        ]),
+        probeWorkerWebGpu(),
       ]);
 
       if (adapter) {
         // GPUAdapter.requestAdapterInfo() застарів і прибраний; у цільових
         // Chrome/Firefox доступний синхронний adapter.info.
         const info: WebGpuAdapterInfo | undefined = adapter.info;
+        const mainVendor = info?.vendor || null;
+        const mainArch = info?.architecture || null;
+        const mainLimits = readWebGpuLimits(adapter.limits);
+        const mainFeatures = adapter.features ? Array.from(adapter.features) : [];
+        const preferredCanvasFormat =
+          typeof nav.gpu?.getPreferredCanvasFormat === "function"
+            ? nav.gpu.getPreferredCanvasFormat()
+            : null;
+        const computeProbe = await probeWebGpuCompute(adapter);
+        const limitsMismatch = Boolean(
+          mainLimits &&
+            workerGpu.limits &&
+            (mainLimits.maxTextureDimension2D !== workerGpu.limits.maxTextureDimension2D ||
+              mainLimits.maxBufferSize !== workerGpu.limits.maxBufferSize ||
+              mainLimits.maxBindGroups !== workerGpu.limits.maxBindGroups ||
+              mainLimits.maxComputeWorkgroupSizeX !== workerGpu.limits.maxComputeWorkgroupSizeX),
+        );
+        const formatMismatch = Boolean(
+          preferredCanvasFormat &&
+            workerGpu.preferredCanvasFormat &&
+            preferredCanvasFormat !== workerGpu.preferredCanvasFormat,
+        );
+        const workerMismatch = Boolean(
+          (mainVendor && workerGpu.vendor && mainVendor !== workerGpu.vendor) ||
+            (mainArch && workerGpu.architecture && mainArch !== workerGpu.architecture) ||
+            limitsMismatch ||
+            formatMismatch ||
+            (workerGpu.featuresCount !== null && mainFeatures.length !== workerGpu.featuresCount),
+        );
 
         webgpu = {
           supported: true,
           adapterAvailable: true,
-          vendor: info?.vendor || null,
-          architecture: info?.architecture || null,
+          vendor: mainVendor,
+          architecture: mainArch,
           device: info?.device || null,
           description: info?.description || null,
           isFallbackAdapter:
@@ -343,10 +1063,24 @@ async function collectWebGlGpuProbe(): Promise<WebGlGpuProbeData> {
               : typeof adapter.isFallbackAdapter === "boolean"
                 ? adapter.isFallbackAdapter
                 : null,
+          features: mainFeatures.slice(0, 32),
+          maxTextureDimension2D: mainLimits?.maxTextureDimension2D ?? null,
+          limits: mainLimits,
+          workerVendor: workerGpu.vendor,
+          workerArchitecture: workerGpu.architecture,
+          workerFeaturesCount: workerGpu.featuresCount,
+          workerLimitsMismatch: limitsMismatch,
+          workerMismatch,
+          preferredCanvasFormat,
+          workerPreferredCanvasFormat: workerGpu.preferredCanvasFormat,
+          computeProbe,
         };
       } else {
         webgpu = {
           ...webgpu,
+          workerVendor: workerGpu.vendor,
+          workerArchitecture: workerGpu.architecture,
+          workerMismatch: workerGpu.available,
           error: "WebGPU адаптер не отримано.",
         };
       }
@@ -358,6 +1092,38 @@ async function collectWebGlGpuProbe(): Promise<WebGlGpuProbeData> {
     }
   }
 
+  const rp1 = renderWebGlSceneOnce();
+  const rp2 = rp1 ? renderWebGlSceneOnce() : null;
+  const [rpVsData, workerGlRp] = await Promise.all([
+    rp1 ? compareWebGlReadPixelsToDataUrl(rp1.pixels, rp1.dataUrl, 64, 64) : Promise.resolve(null),
+    rp1 ? probeWorkerWebGlReadPixels() : Promise.resolve({ hash: null, nonEmpty: false, error: undefined }),
+  ]);
+  const readPixelsProbe =
+    rp1 && rp2
+      ? {
+          supported: true,
+          hash1: rp1.readPixelsHash,
+          hash2: rp2.readPixelsHash,
+          dataUrlHash: rp1.dataUrlHash,
+          workerHash: workerGlRp.hash,
+          workerNonEmpty: workerGlRp.nonEmpty,
+          workerError: workerGlRp.error,
+          stable: rp1.readPixelsHash === rp2.readPixelsHash && rp1.dataUrlHash === rp2.dataUrlHash,
+          nonEmpty: rp1.nonEmpty && rp2.nonEmpty,
+          readPixelsVsDataUrlDiffCount: rpVsData?.diffCount,
+          readPixelsVsDataUrlMaxDelta: rpVsData?.maxDelta,
+        }
+      : {
+          supported: false,
+          hash1: null,
+          hash2: null,
+          dataUrlHash: null,
+          workerHash: null,
+          workerNonEmpty: null,
+          stable: true,
+          nonEmpty: false,
+        };
+
   return {
     webgl1Supported: Boolean(gl1),
     webgl2Supported: Boolean(gl2),
@@ -367,12 +1133,24 @@ async function collectWebGlGpuProbe(): Promise<WebGlGpuProbeData> {
     unmaskedRenderer,
     extensionsCount,
     sampleExtensions,
+    compressedTextureFormats,
     maxTextureSize,
     maxRenderbufferSize,
     maxViewportDims,
     maxVertexAttribs,
     maxCombinedTextureUnits,
+    maxSamples,
+    aliasedLineWidthRange,
+    maxAnisotropy,
+    maxCubeMapTextureSize,
+    maxColorAttachments,
     shaderPrecision,
+    gl1UnmaskedVendor: gl1Unmasked.vendor,
+    gl1UnmaskedRenderer: gl1Unmasked.renderer,
+    gl2UnmaskedVendor: gl2Unmasked.vendor,
+    gl2UnmaskedRenderer: gl2Unmasked.renderer,
+    gl1Gl2Mismatch,
+    readPixelsProbe,
     webgpu,
   };
 }
@@ -458,15 +1236,71 @@ function measureAnalyserSilentUniqueCount(
   }
 }
 
+function collectHardwareAudioInfo(): {
+  hardwareSampleRate: number | null;
+  hardwareMaxChannelCount: number | null;
+  baseLatency: number | null;
+  outputLatency: number | null;
+} {
+  const Ctx =
+    typeof window !== "undefined"
+      ? (window.AudioContext ??
+          (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext)
+      : undefined;
+  if (!Ctx) {
+    return {
+      hardwareSampleRate: null,
+      hardwareMaxChannelCount: null,
+      baseLatency: null,
+      outputLatency: null,
+    };
+  }
+  let ctx: AudioContext | null = null;
+  try {
+    ctx = new Ctx();
+    const extra = ctx as AudioContext & { baseLatency?: number; outputLatency?: number };
+    return {
+      hardwareSampleRate: typeof ctx.sampleRate === "number" ? ctx.sampleRate : null,
+      hardwareMaxChannelCount:
+        typeof ctx.destination?.maxChannelCount === "number"
+          ? ctx.destination.maxChannelCount
+          : null,
+      baseLatency:
+        typeof extra.baseLatency === "number" && Number.isFinite(extra.baseLatency)
+          ? Number(extra.baseLatency.toFixed(6))
+          : null,
+      outputLatency:
+        typeof extra.outputLatency === "number" && Number.isFinite(extra.outputLatency)
+          ? Number(extra.outputLatency.toFixed(6))
+          : null,
+    };
+  } catch {
+    return {
+      hardwareSampleRate: null,
+      hardwareMaxChannelCount: null,
+      baseLatency: null,
+      outputLatency: null,
+    };
+  } finally {
+    try {
+      void ctx?.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 async function collectAudioProbe(): Promise<AudioProbeData> {
   const OfflineCtx =
     typeof window !== "undefined" ? window.OfflineAudioContext : undefined;
+  const hwAudio = collectHardwareAudioInfo();
 
   if (!OfflineCtx) {
     return {
       supported: false,
       sampleRate: null,
       maxChannelCount: null,
+      ...hwAudio,
       hash1: null,
       hash2: null,
       sum1: null,
@@ -497,10 +1331,39 @@ async function collectAudioProbe(): Promise<AudioProbeData> {
       }
     }
 
+    let iframeHash: string | null = null;
+    let iframeMismatch = false;
+    if (typeof document !== "undefined" && document.body) {
+      let iframe: HTMLIFrameElement | null = null;
+      try {
+        iframe = document.createElement("iframe");
+        iframe.style.display = "none";
+        document.body.appendChild(iframe);
+        const iw = iframe.contentWindow as
+          | (Window & {
+              OfflineAudioContext?: typeof OfflineAudioContext;
+              webkitOfflineAudioContext?: typeof OfflineAudioContext;
+            })
+          | null;
+        const IframeOfflineCtx =
+          iw?.OfflineAudioContext ?? iw?.webkitOfflineAudioContext;
+        if (IframeOfflineCtx) {
+          const iframeRun = await runSingleAudioRender(IframeOfflineCtx);
+          iframeHash = iframeRun.hash;
+          iframeMismatch = iframeHash !== run1.hash;
+        }
+      } catch {
+        // ignore blocked iframe OfflineAudioContext
+      } finally {
+        iframe?.remove();
+      }
+    }
+
     return {
       supported: true,
       sampleRate: run1.sampleRate,
       maxChannelCount: run1.maxChannelCount,
+      ...hwAudio,
       hash1: run1.hash,
       hash2: run2.hash,
       sum1: run1.sum,
@@ -510,12 +1373,15 @@ async function collectAudioProbe(): Promise<AudioProbeData> {
       copyFromChannelDiffCount:
         run1.copyFromChannelDiffCount + run2.copyFromChannelDiffCount,
       analyserSilentUniqueCount,
+      iframeHash,
+      iframeMismatch,
     };
   } catch (error) {
     return {
       supported: false,
       sampleRate: null,
       maxChannelCount: null,
+      ...hwAudio,
       hash1: null,
       hash2: null,
       sum1: null,
@@ -549,6 +1415,7 @@ const MACOS_FONTS = [
   "Avenir Next",
   "Helvetica Neue",
   "Apple Color Emoji",
+  "Apple Symbols",
   "PingFang SC",
   "SF Pro Display",
 ];
@@ -563,13 +1430,41 @@ const LINUX_FONTS = [
   "Droid Sans",
 ];
 
+const ANDROID_FONTS = ["Roboto", "Noto Color Emoji", "Droid Sans"];
+
+const WIN11_FONTS = [
+  "Segoe UI Variable",
+  "Segoe Fluent Icons",
+  "Sans Serif Collection",
+];
+
+const FONT_CROSS_CHECK_LIST = [
+  "Segoe UI",
+  "Consolas",
+  "Menlo",
+  "Apple Color Emoji",
+  "Ubuntu",
+  "Liberation Sans",
+];
+
 async function collectFontsAndRectsProbe(): Promise<FontsRectsProbeData> {
-  // 1. System Fonts
+  // 1. System Fonts (Canvas measureText + DOM offsetWidth cross-check)
   const detectedFonts: string[] = [];
   const windowsFonts: string[] = [];
   const macosFonts: string[] = [];
   const linuxFonts: string[] = [];
-  const allFonts = [...WINDOWS_FONTS, ...MACOS_FONTS, ...LINUX_FONTS];
+  const androidFonts: string[] = [];
+  const win11Fonts: string[] = [];
+  const allFonts = Array.from(
+    new Set([
+      ...WINDOWS_FONTS,
+      ...WIN11_FONTS,
+      ...MACOS_FONTS,
+      ...LINUX_FONTS,
+      ...ANDROID_FONTS,
+    ]),
+  );
+  const canvasDetectedSet = new Set<string>();
 
   try {
     const canvas = document.createElement("canvas");
@@ -595,18 +1490,78 @@ async function collectFontsAndRectsProbe(): Promise<FontsRectsProbeData> {
             }
           }
           if (detected) {
-            detectedFonts.push(fontName);
+            canvasDetectedSet.add(fontName);
+            if (!detectedFonts.includes(fontName)) detectedFonts.push(fontName);
             bucket.push(fontName);
           }
         }
       };
 
       checkList(WINDOWS_FONTS, windowsFonts);
+      checkList(WIN11_FONTS, win11Fonts);
       checkList(MACOS_FONTS, macosFonts);
       checkList(LINUX_FONTS, linuxFonts);
+      checkList(ANDROID_FONTS, androidFonts);
     }
   } catch {
     // ignore
+  }
+
+  let domTested = 0;
+  const domMismatches: string[] = [];
+  if (typeof document !== "undefined" && document.body && canvasDetectedSet.size > 0) {
+    const domHost = document.createElement("div");
+    domHost.style.cssText =
+      "position:fixed;left:-9999px;top:0;visibility:hidden;pointer-events:none;white-space:nowrap;";
+    const span = document.createElement("span");
+    span.style.fontSize = "72px";
+    span.textContent = "mmmmmmmmmmlliWWWM0123456789";
+    domHost.appendChild(span);
+    const canvasEl2 = document.createElement("canvas");
+    const canvasCtx2 = canvasEl2.getContext("2d");
+    try {
+      document.body.appendChild(domHost);
+      const baseFamilies = ["monospace", "sans-serif", "serif"];
+      const baseDomWidths: Record<string, number> = {};
+      const baseCanvasWidths: Record<string, number> = {};
+      for (const base of baseFamilies) {
+        span.style.fontFamily = base;
+        baseDomWidths[base] = span.getBoundingClientRect().width;
+        if (canvasCtx2) {
+          canvasCtx2.font = `72px ${base}`;
+          baseCanvasWidths[base] = canvasCtx2.measureText(span.textContent).width;
+        }
+      }
+      for (const fontName of FONT_CROSS_CHECK_LIST) {
+        domTested += 1;
+        let domDetected = false;
+        let canvasDetectedFloat = canvasDetectedSet.has(fontName);
+        if (canvasCtx2) {
+          canvasDetectedFloat = false;
+          for (const base of baseFamilies) {
+            canvasCtx2.font = `72px '${fontName}', ${base}`;
+            if (Math.abs(canvasCtx2.measureText(span.textContent).width - (baseCanvasWidths[base] ?? 0)) > 0.05) {
+              canvasDetectedFloat = true;
+              break;
+            }
+          }
+        }
+        for (const base of baseFamilies) {
+          span.style.fontFamily = `'${fontName}', ${base}`;
+          if (Math.abs(span.getBoundingClientRect().width - baseDomWidths[base]) > 0.05) {
+            domDetected = true;
+            break;
+          }
+        }
+        if (domDetected !== canvasDetectedFloat) {
+          domMismatches.push(`${fontName}(canvas=${canvasDetectedFloat},dom=${domDetected})`);
+        }
+      }
+    } catch {
+      // ignore
+    } finally {
+      domHost.remove();
+    }
   }
 
   // 2. ClientRects noise detection
@@ -631,6 +1586,8 @@ async function collectFontsAndRectsProbe(): Promise<FontsRectsProbeData> {
   let repeatMaxDelta = 0;
   let twinDiffCount = 0;
   let twinMaxDelta = 0;
+  let rangeDiffCount = 0;
+  let rangeMaxDelta = 0;
   let sampleRect: { width: number; height: number } | null = null;
 
   const container = document.createElement("div");
@@ -712,17 +1669,100 @@ async function collectFontsAndRectsProbe(): Promise<FontsRectsProbeData> {
         if (delta > twinMaxDelta) twinMaxDelta = delta;
       }
     }
+
+    if (typeof document.createRange === "function") {
+      try {
+        const rangeSpan = document.createElement("span");
+        rangeSpan.style.cssText =
+          "display:inline-block;white-space:nowrap;font:16px sans-serif;";
+        rangeSpan.textContent = "Antidetect DOMRect 0123456789";
+        container.appendChild(rangeSpan);
+        const elRect = rangeSpan.getBoundingClientRect();
+        const elClientRect = rangeSpan.getClientRects()[0];
+        const range = document.createRange();
+        range.selectNodeContents(rangeSpan);
+        const rangeRect = range.getBoundingClientRect();
+        const rangeClientRect = range.getClientRects()[0];
+        const rangePairs: Array<[number, number]> = [
+          [elRect.width, rangeRect.width],
+          [elRect.height, rangeRect.height],
+          ...(elClientRect
+            ? ([
+                [elRect.width, elClientRect.width],
+                [elRect.height, elClientRect.height],
+              ] as Array<[number, number]>)
+            : []),
+          ...(rangeClientRect
+            ? ([
+                [elRect.width, rangeClientRect.width],
+                [elRect.height, rangeClientRect.height],
+              ] as Array<[number, number]>)
+            : []),
+        ];
+        for (const [a, b] of rangePairs) {
+          const delta = Math.abs(a - b);
+          const tolerance = Math.max(1e-4, Math.max(Math.abs(a), Math.abs(b)) * 1e-6);
+          if (delta > tolerance) {
+            rangeDiffCount += 1;
+            if (delta > rangeMaxDelta) rangeMaxDelta = delta;
+          }
+        }
+      } catch {
+        // ignore unsupported Range rect probe
+      }
+    }
   } catch {
     // ignore
   } finally {
     container.remove();
   }
 
+  const multiScriptFallback: Record<string, { width: number; height: number }> = {};
+  try {
+    if (document.body) {
+      const msContainer = document.createElement("div");
+      msContainer.style.cssText =
+        "position:absolute;left:-9999px;top:-9999px;visibility:hidden;pointer-events:none;font-family:sans-serif;font-size:16px;line-height:normal;";
+      const msSamples: Array<[string, string]> = [
+        ["ar", "العربية"],
+        ["ja", "日本語"],
+        ["hi", "हिन्दी"],
+        ["math", "∑∫∂√∞"],
+      ];
+      const spans: Array<[string, HTMLSpanElement]> = [];
+      for (const [key, text] of msSamples) {
+        const sp = document.createElement("span");
+        sp.style.cssText = "display:inline-block;white-space:nowrap;";
+        sp.textContent = text;
+        msContainer.appendChild(sp);
+        spans.push([key, sp]);
+      }
+      document.body.appendChild(msContainer);
+      for (const [key, sp] of spans) {
+        const r = sp.getBoundingClientRect();
+        multiScriptFallback[key] = {
+          width: Number(r.width.toFixed(3)),
+          height: Number(r.height.toFixed(3)),
+        };
+      }
+      msContainer.remove();
+    }
+  } catch {
+    // ignore
+  }
+
   return {
     detectedFonts,
     windowsFonts,
+    win11Fonts,
     macosFonts,
     linuxFonts,
+    androidFonts,
+    multiScriptFallback,
+    domCrossCheck: {
+      tested: domTested,
+      mismatches: domMismatches,
+    },
     totalTested: allFonts.length,
     clientRects: {
       measured,
@@ -731,6 +1771,8 @@ async function collectFontsAndRectsProbe(): Promise<FontsRectsProbeData> {
       repeatMaxDelta,
       twinDiffCount,
       twinMaxDelta,
+      rangeDiffCount,
+      rangeMaxDelta,
       sampleRect,
     },
   };
@@ -817,16 +1859,50 @@ async function collectVoices(): Promise<OsEnvProbeData["voices"]> {
     }
   }
 
+  const defVoice = list.find((v) => v.default) ?? null;
+
   return {
     supported: true,
     loaded,
     total: list.length,
     localCount,
+    defaultVoiceName: defVoice ? defVoice.name : null,
+    defaultVoiceLang: defVoice ? defVoice.lang : null,
     sampleNames: list.slice(0, 6).map((v) => v.name),
     windowsMatches,
     appleMatches,
     linuxMatches,
   };
+}
+
+function measureCssTrigonometric(): {
+  cssTrigSin: number | null;
+  cssTrigTan: number | null;
+} {
+  if (typeof document === "undefined" || !document.body) {
+    return { cssTrigSin: null, cssTrigTan: null };
+  }
+  const el = document.createElement("div");
+  el.style.cssText =
+    "position:fixed;left:-9999px;top:0;visibility:hidden;pointer-events:none;width:calc(sin(1) * 100000px);height:calc(tan(1) * 10000px);";
+  try {
+    document.body.appendChild(el);
+    const cs = getComputedStyle(el);
+    const w = parseFloat(cs.width);
+    const h = parseFloat(cs.height);
+    return {
+      cssTrigSin: Number.isFinite(w) && w > 0 ? w : null,
+      cssTrigTan: Number.isFinite(h) && h > 0 ? h : null,
+    };
+  } catch {
+    return { cssTrigSin: null, cssTrigTan: null };
+  } finally {
+    try {
+      el.remove();
+    } catch {
+      // ignore
+    }
+  }
 }
 
 function collectJsEngine(): OsEnvProbeData["jsEngine"] {
@@ -839,6 +1915,8 @@ function collectJsEngine(): OsEnvProbeData["jsEngine"] {
     cbrt: Math.cbrt(100),
     log1p: Math.log1p(10),
   };
+  const mathTanh = Math.tanh(-2e-17);
+  const { cssTrigSin, cssTrigTan } = measureCssTrigonometric();
 
   const mathHash = hashStringHex(Object.values(mathSamples).join("|"));
   const evalToStringLength = eval.toString().length;
@@ -857,15 +1935,12 @@ function collectJsEngine(): OsEnvProbeData["jsEngine"] {
         ? "at_symbol"
         : "other";
 
+  const isGecko = isGeckoEngine();
   let detectedEngine: OsEnvProbeData["jsEngine"]["detectedEngine"] = "unknown";
   if (errorStackStyle === "v8" && evalToStringLength === 33) {
     detectedEngine = "v8";
   } else if (errorStackStyle === "at_symbol") {
-    const isMoz =
-      typeof CSS !== "undefined" &&
-      typeof CSS.supports === "function" &&
-      CSS.supports("-moz-appearance", "none");
-    detectedEngine = isMoz || evalToStringLength === 37 ? "spidermonkey" : "other";
+    detectedEngine = isGecko || evalToStringLength === 37 ? "spidermonkey" : "other";
   }
 
   let nullPropertyError: string | null = null;
@@ -875,20 +1950,13 @@ function collectJsEngine(): OsEnvProbeData["jsEngine"] {
     nullPropertyError = String(e);
   }
 
-  let hasToSource = false;
-  try {
-    throw "xyz";
-  } catch (e) {
-    try {
-      const candidate = e as { toSource?: () => string };
-      if (typeof candidate.toSource === "function") {
-        candidate.toSource();
-        hasToSource = true;
-      }
-    } catch {
-      hasToSource = false;
-    }
-  }
+  const errorStackTraceLimit =
+    typeof (Error as { stackTraceLimit?: unknown }).stackTraceLimit === "number"
+      ? (Error as { stackTraceLimit: number }).stackTraceLimit
+      : null;
+  const hasNavigatorTaintEnabled =
+    typeof navigator !== "undefined" &&
+    typeof (navigator as { taintEnabled?: unknown }).taintEnabled === "function";
 
   return {
     detectedEngine,
@@ -896,8 +1964,13 @@ function collectJsEngine(): OsEnvProbeData["jsEngine"] {
     errorStackStyle,
     mathHash,
     mathSamples,
+    mathTanh,
+    cssTrigSin,
+    cssTrigTan,
     nullPropertyError,
-    hasToSource,
+    hasToSource: false,
+    errorStackTraceLimit,
+    hasNavigatorTaintEnabled,
   };
 }
 
@@ -928,11 +2001,23 @@ async function collectMediaDevices(): Promise<OsEnvProbeData["mediaDevices"]> {
     let audioInput = 0;
     let videoInput = 0;
     let audioOutput = 0;
+    const groupKinds = new Map<string, Set<string>>();
+    let nonEmptyGroupIdCount = 0;
     for (const d of devices) {
       if (d.kind === "audioinput") audioInput += 1;
       else if (d.kind === "videoinput") videoInput += 1;
       else if (d.kind === "audiooutput") audioOutput += 1;
+      const gid = (d.groupId ?? "").trim();
+      if (gid.length > 0) {
+        nonEmptyGroupIdCount += 1;
+        const set = groupKinds.get(gid) ?? new Set<string>();
+        set.add(d.kind);
+        groupKinds.set(gid, set);
+      }
     }
+    const duplicateGroupIdAcrossKinds = Array.from(groupKinds.values()).some(
+      (kinds) => kinds.has("videoinput") && (kinds.has("audioinput") || kinds.has("audiooutput")),
+    );
 
     return {
       supported: true,
@@ -940,6 +2025,8 @@ async function collectMediaDevices(): Promise<OsEnvProbeData["mediaDevices"]> {
       videoInput,
       audioOutput,
       total: devices.length,
+      duplicateGroupIdAcrossKinds,
+      nonEmptyGroupIdCount,
     };
   } catch (error) {
     return {
@@ -988,46 +2075,327 @@ function collectCssMedia(): OsEnvProbeData["cssMedia"] {
         ? "light"
         : "no-preference",
     forcedColors: matchMediaQuery("(forced-colors: active)") ? "active" : "none",
+    dynamicRange: matchMediaQuery("(dynamic-range: high)")
+      ? "high"
+      : matchMediaQuery("(dynamic-range: standard)")
+        ? "standard"
+        : null,
+    videoDynamicRange: matchMediaQuery("(video-dynamic-range: high)")
+      ? "high"
+      : matchMediaQuery("(video-dynamic-range: standard)")
+        ? "standard"
+        : null,
+    update: matchMediaQuery("(update: fast)")
+      ? "fast"
+      : matchMediaQuery("(update: slow)")
+        ? "slow"
+        : matchMediaQuery("(update: none)")
+          ? "none"
+          : null,
+    scripting: matchMediaQuery("(scripting: enabled)")
+      ? "enabled"
+      : matchMediaQuery("(scripting: initial-only)")
+        ? "initial-only"
+        : matchMediaQuery("(scripting: none)")
+          ? "none"
+          : null,
+    prefersContrast: matchMediaQuery("(prefers-contrast: more)")
+      ? "more"
+      : matchMediaQuery("(prefers-contrast: less)")
+        ? "less"
+        : matchMediaQuery("(prefers-contrast: custom)")
+          ? "custom"
+          : matchMediaQuery("(prefers-contrast: no-preference)")
+            ? "no-preference"
+            : null,
   };
+}
+
+function collectScrollbarWidth(): number | null {
+  if (typeof document === "undefined" || !document.body) return null;
+  const el = document.createElement("div");
+  el.style.cssText =
+    "position:fixed;left:-9999px;top:0;width:100px;height:100px;overflow:scroll;visibility:hidden;pointer-events:none;";
+  try {
+    document.body.appendChild(el);
+    return Math.max(0, el.offsetWidth - el.clientWidth);
+  } catch {
+    return null;
+  } finally {
+    try {
+      el.remove();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+async function collectMediaCapabilities(): Promise<NonNullable<OsEnvProbeData["mediaCapabilities"]>> {
+  const mc =
+    typeof navigator !== "undefined"
+      ? (navigator as Navigator & {
+          mediaCapabilities?: {
+            decodingInfo?: (cfg: unknown) => Promise<{ powerEfficient?: boolean }>;
+          };
+        }).mediaCapabilities
+      : undefined;
+  if (!mc || typeof mc.decodingInfo !== "function") {
+    return {
+      supported: false,
+      h264PowerEfficient: null,
+      vp9PowerEfficient: null,
+      av1PowerEfficient: null,
+    };
+  }
+  const probeCodec = async (contentType: string): Promise<boolean | null> => {
+    try {
+      const res = await Promise.race([
+        mc.decodingInfo!({
+          type: "media-source",
+          video: {
+            contentType,
+            width: 1920,
+            height: 1080,
+            bitrate: 4_000_000,
+            framerate: 30,
+          },
+        }),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1000)),
+      ]);
+      return res && typeof res.powerEfficient === "boolean" ? res.powerEfficient : null;
+    } catch {
+      return null;
+    }
+  };
+  const [h264PowerEfficient, vp9PowerEfficient, av1PowerEfficient] = await Promise.all([
+    probeCodec('video/mp4; codecs="avc1.640028"'),
+    probeCodec('video/webm; codecs="vp09.00.10.08"'),
+    probeCodec('video/mp4; codecs="av01.0.04M.08"'),
+  ]);
+  return {
+    supported: true,
+    h264PowerEfficient,
+    vp9PowerEfficient,
+    av1PowerEfficient,
+  };
+}
+
+async function collectStorageEstimate(): Promise<{
+  quota: number | null;
+  usage: number | null;
+}> {
+  if (
+    typeof navigator === "undefined" ||
+    !navigator.storage ||
+    typeof navigator.storage.estimate !== "function"
+  ) {
+    return { quota: null, usage: null };
+  }
+  try {
+    const est = await Promise.race([
+      navigator.storage.estimate(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1000)),
+    ]);
+    return {
+      quota: typeof est?.quota === "number" ? est.quota : null,
+      usage: typeof est?.usage === "number" ? est.usage : null,
+    };
+  } catch {
+    return { quota: null, usage: null };
+  }
+}
+
+async function collectCpuCoreBenchmark(
+  claimedCores: number | null,
+): Promise<NonNullable<OsEnvProbeData["cpuBenchmark"]>> {
+  const claimed = claimedCores ?? 0;
+  if (typeof Worker === "undefined") {
+    return {
+      supported: false,
+      claimedCores: claimed,
+      workersSpawned: 0,
+      singleMs: null,
+      parallelMs: null,
+      effectiveCores: null,
+      skippedReason: "WebWorker недоступний",
+    };
+  }
+  if (claimed < 8) {
+    return {
+      supported: false,
+      claimedCores: claimed,
+      workersSpawned: 0,
+      singleMs: null,
+      parallelMs: null,
+      effectiveCores: null,
+      skippedReason: "Менше 8 заявлених ядер",
+    };
+  }
+
+  const workerCount = Math.min(claimed, 16);
+  const src = `
+    self.onmessage = function() {
+      var t0 = performance.now();
+      var x = 0x12345678;
+      for (var i = 0; i < 3000000; i++) {
+        x = (Math.imul(x ^ (i & 0xff), 0x45d9f3b) + i) | 0;
+      }
+      postMessage({ ms: performance.now() - t0, x: x });
+    };
+  `;
+  const url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
+  const workers: Worker[] = [];
+  const runOne = (w: Worker): Promise<number> =>
+    new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error("timeout")), 1500);
+      w.onmessage = (e: MessageEvent<{ ms?: number }>) => {
+        clearTimeout(t);
+        resolve(typeof e.data?.ms === "number" ? e.data.ms : 0);
+      };
+      w.onerror = () => {
+        clearTimeout(t);
+        reject(new Error("worker error"));
+      };
+      w.postMessage(1);
+    });
+
+  try {
+    const singleWorker = new Worker(url);
+    workers.push(singleWorker);
+    const singleMs = await runOne(singleWorker);
+    singleWorker.terminate();
+    workers.length = 0;
+
+    for (let i = 0; i < workerCount; i += 1) {
+      workers.push(new Worker(url));
+    }
+    const wallStart = performance.now();
+    await Promise.race([
+      Promise.all(workers.map((w) => runOne(w))),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("timeout")), 1500)),
+    ]);
+    const parallelMs = performance.now() - wallStart;
+    const effectiveCores =
+      singleMs > 0.2 && parallelMs > 0.2
+        ? Number(((singleMs * workerCount) / parallelMs).toFixed(2))
+        : null;
+
+    return {
+      supported: true,
+      claimedCores: claimed,
+      workersSpawned: workerCount,
+      singleMs: Number(singleMs.toFixed(2)),
+      parallelMs: Number(parallelMs.toFixed(2)),
+      effectiveCores,
+    };
+  } catch (e) {
+    return {
+      supported: false,
+      claimedCores: claimed,
+      workersSpawned: workerCount,
+      singleMs: null,
+      parallelMs: null,
+      effectiveCores: null,
+      skippedReason: e instanceof Error ? e.message : "benchmark error",
+    };
+  } finally {
+    for (const w of workers) {
+      try {
+        w.terminate();
+      } catch {
+        // ignore
+      }
+    }
+    URL.revokeObjectURL(url);
+  }
 }
 
 async function collectOsEnvProbe(): Promise<OsEnvProbeData> {
   const nav = navigator as NavigatorWithHardware;
-  const [voices, mediaDevices] = await Promise.all([
+  const claimedCores =
+    typeof nav.hardwareConcurrency === "number" ? nav.hardwareConcurrency : null;
+  const [voices, mediaDevices, mediaCapabilities, storageEst, cpuBenchmark] = await Promise.all([
     collectVoices(),
     collectMediaDevices(),
+    collectMediaCapabilities(),
+    collectStorageEstimate(),
+    collectCpuCoreBenchmark(claimedCores),
   ]);
+  const scr = window.screen as ScreenWithAvailPos | undefined;
+  const screenWidth = scr?.width ?? 0;
+  const dpr = window.devicePixelRatio ?? 1;
+  const colorDepth = scr?.colorDepth ?? 0;
+  const bitsPerChannel =
+    colorDepth === 30 ? 10 : colorDepth >= 24 ? 8 : Math.max(1, Math.floor(colorDepth / 3));
+  const perfMem = (
+    typeof performance !== "undefined"
+      ? (performance as unknown as { memory?: { jsHeapSizeLimit?: number } }).memory
+      : undefined
+  );
 
   return {
     voices,
     screen: {
-      width: window.screen?.width ?? 0,
-      height: window.screen?.height ?? 0,
-      availWidth: window.screen?.availWidth ?? 0,
-      availHeight: window.screen?.availHeight ?? 0,
-      colorDepth: window.screen?.colorDepth ?? 0,
-      pixelDepth: window.screen?.pixelDepth ?? 0,
+      width: screenWidth,
+      height: scr?.height ?? 0,
+      availWidth: scr?.availWidth ?? 0,
+      availHeight: scr?.availHeight ?? 0,
+      colorDepth,
+      pixelDepth: scr?.pixelDepth ?? 0,
       innerWidth: window.innerWidth ?? 0,
       innerHeight: window.innerHeight ?? 0,
       outerWidth: window.outerWidth ?? 0,
       outerHeight: window.outerHeight ?? 0,
-      devicePixelRatio: window.devicePixelRatio ?? 1,
+      devicePixelRatio: dpr,
+      availTop: typeof scr?.availTop === "number" ? scr.availTop : 0,
+      availLeft: typeof scr?.availLeft === "number" ? scr.availLeft : 0,
+      orientationType: scr?.orientation?.type ?? null,
+      deviceWidthMatches:
+        screenWidth > 0 ? matchMediaQuery(`(device-width: ${screenWidth}px)`) : null,
+      dprMatches:
+        dpr > 0
+          ? matchMediaQuery(
+              `(min-resolution: ${(dpr - 0.02).toFixed(3)}dppx) and (max-resolution: ${(dpr + 0.02).toFixed(3)}dppx)`,
+            )
+          : null,
+      colorDepthMatches:
+        colorDepth > 0
+          ? matchMediaQuery(`(color: ${bitsPerChannel})`) ||
+            matchMediaQuery(`(min-color: ${bitsPerChannel})`)
+          : null,
       documentHidden: document.visibilityState === "hidden",
     },
+    scrollbarWidth: collectScrollbarWidth(),
+    mediaCapabilities,
     jsEngine: collectJsEngine(),
     hardware: {
-      hardwareConcurrency:
-        typeof nav.hardwareConcurrency === "number"
-          ? nav.hardwareConcurrency
-          : null,
+      hardwareConcurrency: claimedCores,
       deviceMemory:
         typeof nav.deviceMemory === "number" ? nav.deviceMemory : null,
       maxTouchPoints:
         typeof nav.maxTouchPoints === "number" ? nav.maxTouchPoints : 0,
+      hasGetBattery: typeof navigator !== "undefined" && "getBattery" in navigator,
+      jsHeapSizeLimit:
+        typeof perfMem?.jsHeapSizeLimit === "number" ? perfMem.jsHeapSizeLimit : null,
+      storageQuotaBytes: storageEst.quota,
+      storageUsageBytes: storageEst.usage,
     },
+    cpuBenchmark,
     mediaDevices,
     cssMedia: collectCssMedia(),
   };
+}
+
+function isGeckoEngine(): boolean {
+  return safeCheck(
+    () =>
+      (typeof CSS !== "undefined" &&
+        typeof CSS.supports === "function" &&
+        (CSS.supports("-moz-user-select", "none") ||
+          CSS.supports("-moz-appearance", "none"))) ||
+      (typeof window !== "undefined" && "mozInnerScreenX" in window) ||
+      (typeof navigator !== "undefined" && "buildID" in navigator),
+  );
 }
 
 function safeCheck(check: () => boolean): boolean {
@@ -1059,7 +2427,7 @@ function collectPlatformEstimateProbe(): PlatformEstimateProbeData {
     isV8Engine ||
     (typeof navigator !== "undefined" &&
       ("userAgentData" in navigator || /Chrome\//.test(navigator.userAgent)) &&
-      !safeCheck(() => typeof CSS !== "undefined" && CSS.supports("-moz-appearance", "none")));
+      !isGeckoEngine());
 
   const win = typeof window !== "undefined" ? (window as unknown as Record<string, unknown>) : {};
   const nav = typeof navigator !== "undefined" ? (navigator as unknown as Record<string, unknown>) : {};
@@ -1221,7 +2589,6 @@ function collectPlatformEstimateProbe(): PlatformEstimateProbeData {
       ...hasFeature(v89, hasHid),
       ...hasFeature(v89, hasSerial),
       hasSharedWorker,
-      ...hasFeature(v81, !hasAppBadge),
     ],
   };
 
@@ -1283,7 +2650,7 @@ const VIDEO_CODECS = [
   'video/x-matroska; codecs="theora"',
 ];
 
-function collectMediaCodecsProbe(): MediaCodecsProbeData {
+async function collectMediaCodecsProbe(): Promise<MediaCodecsProbeData> {
   const audioCanPlay: Record<string, string | null> = {};
   const videoCanPlay: Record<string, string | null> = {};
 
@@ -1339,6 +2706,10 @@ function collectMediaCodecsProbe(): MediaCodecsProbeData {
   let rtcVideoCapabilitiesHash: string | null = null;
   let rtcAudioCodecCount: number | null = null;
   let rtcVideoCodecCount: number | null = null;
+  let rtcVideoMimeTypes: string[] = [];
+  let rtcH264Profiles: string[] = [];
+  let rtcHasAv1 = false;
+  let rtcHasHevc = false;
 
   try {
     if (
@@ -1358,10 +2729,133 @@ function collectMediaCodecsProbe(): MediaCodecsProbeData {
         rtcVideoCodecCount = Array.isArray(videoCaps.codecs)
           ? videoCaps.codecs.length
           : 0;
+        if (Array.isArray(videoCaps.codecs)) {
+          const mimeSet = new Set<string>();
+          const h264Set = new Set<string>();
+          for (const codec of videoCaps.codecs) {
+            const mime = String(codec?.mimeType ?? "")
+              .replace(/^video\//i, "")
+              .toUpperCase();
+            if (
+              mime &&
+              mime !== "RTX" &&
+              mime !== "RED" &&
+              mime !== "ULPFEC" &&
+              mime !== "FLEXFEC-03"
+            ) {
+              mimeSet.add(mime);
+              if (mime === "AV1" || mime === "AV1X") rtcHasAv1 = true;
+              if (mime === "H265" || mime === "HEVC") rtcHasHevc = true;
+            }
+            const fmtp = String(codec?.sdpFmtpLine ?? "");
+            const m = /profile-level-id=([0-9a-fA-F]+)/i.exec(fmtp);
+            if (mime === "H264" && m?.[1]) {
+              h264Set.add(m[1].toLowerCase());
+            }
+          }
+          rtcVideoMimeTypes = Array.from(mimeSet).slice(0, 12);
+          rtcH264Profiles = Array.from(h264Set).slice(0, 10);
+        }
       }
     }
   } catch {
     // ignore
+  }
+
+  let webcodecs: MediaCodecsProbeData["webcodecs"] = {
+    supported: false,
+    decodeHw: {},
+    decodeSw: {},
+    encodeHw: {},
+  };
+  try {
+    const wc = globalThis as unknown as {
+      VideoDecoder?: {
+        isConfigSupported?: (cfg: {
+          codec: string;
+          hardwareAcceleration?: string;
+        }) => Promise<{ supported?: boolean }>;
+      };
+      VideoEncoder?: {
+        isConfigSupported?: (cfg: {
+          codec: string;
+          width: number;
+          height: number;
+          hardwareAcceleration?: string;
+        }) => Promise<{ supported?: boolean }>;
+      };
+    };
+    const vdSupported = typeof wc.VideoDecoder?.isConfigSupported === "function";
+    const veSupported = typeof wc.VideoEncoder?.isConfigSupported === "function";
+    if (vdSupported || veSupported) {
+      const decodeHw: Record<string, boolean> = {};
+      const decodeSw: Record<string, boolean> = {};
+      const encodeHw: Record<string, boolean> = {};
+      const defs: Array<[string, string]> = [
+        ["h264", "avc1.42E01E"],
+        ["vp9", "vp09.00.10.08"],
+        ["av1", "av01.0.04M.08"],
+        ["hevc", "hvc1.1.6.L93.B0"],
+      ];
+      const probeTimed = async (p: Promise<{ supported?: boolean }>): Promise<boolean> => {
+        try {
+          const r = await Promise.race([
+            p,
+            new Promise<{ supported?: boolean }>((resolve) =>
+              setTimeout(() => resolve({ supported: false }), 1000),
+            ),
+          ]);
+          return Boolean(r?.supported);
+        } catch {
+          return false;
+        }
+      };
+
+      await Promise.all([
+        ...(vdSupported
+          ? defs.flatMap(([k, codec]) => [
+              probeTimed(
+                wc.VideoDecoder!.isConfigSupported!({
+                  codec,
+                  hardwareAcceleration: "prefer-hardware",
+                }),
+              ).then((v) => {
+                decodeHw[k] = v;
+              }),
+              probeTimed(
+                wc.VideoDecoder!.isConfigSupported!({
+                  codec,
+                  hardwareAcceleration: "prefer-software",
+                }),
+              ).then((v) => {
+                decodeSw[k] = v;
+              }),
+            ])
+          : []),
+        ...(veSupported
+          ? defs.slice(0, 3).map(([k, codec]) =>
+              probeTimed(
+                wc.VideoEncoder!.isConfigSupported!({
+                  codec,
+                  width: 640,
+                  height: 360,
+                  hardwareAcceleration: "prefer-hardware",
+                }),
+              ).then((v) => {
+                encodeHw[k] = v;
+              }),
+            )
+          : []),
+      ]);
+      webcodecs = {
+        supported: true,
+        decodeHw,
+        decodeSw,
+        encodeHw,
+      };
+    }
+  } catch {
+    // ignore WebCodecs errors
   }
 
   const h264Codec = 'video/mp4; codecs="avc1.42E01E"';
@@ -1381,6 +2875,11 @@ function collectMediaCodecsProbe(): MediaCodecsProbeData {
     supportsVp8: Boolean(videoCanPlay[vp8Codec] || videoMs[vp8Codec]),
     rtcVideoCodecCount,
     rtcAudioCodecCount,
+    rtcVideoMimeTypes,
+    rtcH264Profiles,
+    rtcHasAv1,
+    rtcHasHevc,
+    webcodecs,
   };
 }
 
@@ -1827,12 +3326,7 @@ async function collectResistanceProbe(): Promise<ResistanceProbeData> {
   // RFP у Firefox ≈ 16.67 мс; штатно 0.005–1 мс.
   const timerPrecisionReduced = timerResolutionMs !== null && timerResolutionMs >= 15;
 
-  const isGecko = safeCheck(
-    () =>
-      typeof CSS !== "undefined" &&
-      typeof CSS.supports === "function" &&
-      CSS.supports("-moz-appearance", "none"),
-  );
+  const isGecko = isGeckoEngine();
   // Знижена точність таймера в Gecko — штатний privacy.resistFingerprinting.
   const privacyBrowser: ResistanceProbeData["privacyBrowser"] =
     isGecko && timerPrecisionReduced ? "Firefox RFP" : null;
@@ -1919,7 +3413,7 @@ function drawCrossApiScene(ctx: OffscreenCanvasRenderingContext2D | CanvasRender
   // а краї антиаліасингу дають і криві.
 }
 
-function fnv1aHex(data: Uint8ClampedArray): string {
+function fnv1aHex(data: ArrayLike<number>): string {
   let h = 0x811c9dc5;
   for (let i = 0; i < data.length; i += 1) {
     h ^= data[i] ?? 0;
@@ -1929,7 +3423,12 @@ function fnv1aHex(data: Uint8ClampedArray): string {
 }
 
 async function collectCanvasCrossApiProbe(): Promise<CanvasCrossApiProbeData> {
-  const result: CanvasCrossApiProbeData = { mainHash: null, workerHash: null, roundtripHash: null };
+  const result: CanvasCrossApiProbeData = {
+    mainHash: null,
+    workerHash: null,
+    roundtripHash: null,
+    blobRoundtripHash: null,
+  };
   try {
     const canvas = document.createElement("canvas");
     canvas.width = 240;
@@ -1940,19 +3439,63 @@ async function collectCanvasCrossApiProbe(): Promise<CanvasCrossApiProbeData> {
     drawCrossApiScene(ctx);
     result.mainHash = fnv1aHex(ctx.getImageData(0, 0, 240, 60).data);
 
-    const img = new Image();
-    await new Promise<void>((resolve, reject) => {
-      img.onload = () => resolve();
-      img.onerror = () => reject(new Error("decode"));
-      img.src = canvas.toDataURL("image/png");
-    });
-    const c2 = document.createElement("canvas");
-    c2.width = 240;
-    c2.height = 60;
-    const ctx2 = c2.getContext("2d", { willReadFrequently: true });
-    if (ctx2) {
+    // Повні TextMetrics (DirectWrite vs CoreText vs FreeType + стабільність повтору)
+    try {
+      ctx.font = "16px Arial, sans-serif";
+      const tm1 = ctx.measureText("Antidetect TextMetrics 0123456789 🦊");
+      const tm2 = ctx.measureText("Antidetect TextMetrics 0123456789 🦊");
+      const ascent = Number((tm1.actualBoundingBoxAscent ?? 0).toFixed(4));
+      const descent = Number((tm1.actualBoundingBoxDescent ?? 0).toFixed(4));
+      const width = Number((tm1.width ?? 0).toFixed(4));
+      const repeatDiff =
+        Math.abs((tm1.width ?? 0) - (tm2.width ?? 0)) +
+        Math.abs((tm1.actualBoundingBoxAscent ?? 0) - (tm2.actualBoundingBoxAscent ?? 0)) +
+        Math.abs((tm1.actualBoundingBoxDescent ?? 0) - (tm2.actualBoundingBoxDescent ?? 0));
+      result.textMetrics = {
+        hash: hashStringHex(`${width}|${ascent}|${descent}`),
+        repeatDiff: Number(repeatDiff.toFixed(6)),
+        width,
+        actualBoundingBoxAscent: ascent,
+        actualBoundingBoxDescent: descent,
+      };
+    } catch {
+      // ignore TextMetrics extras
+    }
+
+    const decodeIntoHash = async (src: string): Promise<string | null> => {
+      const img = new Image();
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error("decode"));
+        img.src = src;
+      });
+      const c2 = document.createElement("canvas");
+      c2.width = 240;
+      c2.height = 60;
+      const ctx2 = c2.getContext("2d", { willReadFrequently: true });
+      if (!ctx2) return null;
       ctx2.drawImage(img, 0, 0);
-      result.roundtripHash = fnv1aHex(ctx2.getImageData(0, 0, 240, 60).data);
+      return fnv1aHex(ctx2.getImageData(0, 0, 240, 60).data);
+    };
+
+    result.roundtripHash = await decodeIntoHash(canvas.toDataURL("image/png"));
+
+    if (typeof canvas.toBlob === "function") {
+      try {
+        const blob = await new Promise<Blob | null>((resolve) =>
+          canvas.toBlob((b) => resolve(b), "image/png"),
+        );
+        if (blob) {
+          const blobUrl = URL.createObjectURL(blob);
+          try {
+            result.blobRoundtripHash = await decodeIntoHash(blobUrl);
+          } finally {
+            URL.revokeObjectURL(blobUrl);
+          }
+        }
+      } catch {
+        // ignore toBlob errors
+      }
     }
   } catch {
     // головний шлях недоступний — порівнювати нічого
@@ -1998,6 +3541,168 @@ async function collectCanvasCrossApiProbe(): Promise<CanvasCrossApiProbeData> {
   return result;
 }
 
+function collectFormControlsProbe(): FormControlsProbeData {
+  if (typeof document === "undefined" || !document.body) {
+    return { supported: false, hash: null, controls: {}, zeroSizedControls: [] };
+  }
+  const wrap = document.createElement("div");
+  wrap.style.cssText =
+    "position:fixed;left:-9999px;top:0;visibility:hidden;pointer-events:none;all:initial;";
+  const specs: Array<[string, () => HTMLElement]> = [
+    [
+      "select",
+      () => {
+        const el = document.createElement("select");
+        const opt = document.createElement("option");
+        opt.textContent = "Option";
+        el.appendChild(opt);
+        return el;
+      },
+    ],
+    [
+      "checkbox",
+      () => {
+        const el = document.createElement("input");
+        el.type = "checkbox";
+        return el;
+      },
+    ],
+    [
+      "range",
+      () => {
+        const el = document.createElement("input");
+        el.type = "range";
+        return el;
+      },
+    ],
+    [
+      "date",
+      () => {
+        const el = document.createElement("input");
+        el.type = "date";
+        return el;
+      },
+    ],
+    [
+      "color",
+      () => {
+        const el = document.createElement("input");
+        el.type = "color";
+        return el;
+      },
+    ],
+    [
+      "meter",
+      () => {
+        const el = document.createElement("meter");
+        el.value = 0.5;
+        return el;
+      },
+    ],
+    [
+      "progress",
+      () => {
+        const el = document.createElement("progress");
+        el.value = 0.5;
+        return el;
+      },
+    ],
+    [
+      "button",
+      () => {
+        const el = document.createElement("button");
+        el.textContent = "OK";
+        return el;
+      },
+    ],
+  ];
+  const elements: Array<[string, HTMLElement]> = [];
+  try {
+    for (const [key, mk] of specs) {
+      const el = mk();
+      wrap.appendChild(el);
+      elements.push([key, el]);
+    }
+    document.body.appendChild(wrap);
+
+    const controls: Record<string, { w: number; h: number; font: string }> = {};
+    const zeroSizedControls: string[] = [];
+    const hashParts: string[] = [];
+    for (const [key, el] of elements) {
+      const r = el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      const w = Number(r.width.toFixed(2));
+      const h = Number(r.height.toFixed(2));
+      const font = cs.fontFamily || "";
+      controls[key] = { w, h, font };
+      hashParts.push(`${key}:${w}x${h}:${font}`);
+      if (w <= 0 || h <= 0) {
+        zeroSizedControls.push(key);
+      }
+    }
+    return {
+      supported: true,
+      hash: hashStringHex(hashParts.join("|")),
+      controls,
+      zeroSizedControls,
+    };
+  } catch {
+    return { supported: false, hash: null, controls: {}, zeroSizedControls: [] };
+  } finally {
+    try {
+      wrap.remove();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function collectEmojiProbe(): EmojiProbeData {
+  if (typeof document === "undefined") {
+    return { supported: false, hash: null, widths: {}, zwjFlagRatio: null, hasColorPixels: null };
+  }
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = 48;
+    canvas.height = 48;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) {
+      return { supported: false, hash: null, widths: {}, zwjFlagRatio: null, hasColorPixels: null };
+    }
+    ctx.font = "32px sans-serif";
+    const samples = ["😀", "🏳️‍🌈", "🐦‍🔥", "🫩"];
+    const widths: Record<string, number> = {};
+    for (const em of samples) {
+      widths[em] = Number(ctx.measureText(em).width.toFixed(3));
+    }
+    const baseW = widths["😀"] ?? 0;
+    const flagW = widths["🏳️‍🌈"] ?? 0;
+    const zwjFlagRatio = baseW > 0 ? Number((flagW / baseW).toFixed(3)) : null;
+
+    ctx.clearRect(0, 0, 48, 48);
+    ctx.fillText("😀", 4, 34);
+    const px = ctx.getImageData(0, 0, 48, 48).data;
+    let colorPixels = 0;
+    for (let i = 0; i < px.length; i += 4) {
+      if ((px[i + 3] ?? 0) > 0 && (px[i] !== px[i + 1] || px[i + 1] !== px[i + 2])) {
+        colorPixels += 1;
+      }
+    }
+    const hash = hashStringHex(
+      `${Object.entries(widths).map(([k, v]) => `${k}=${v}`).join("|")}|color=${colorPixels > 0}`,
+    );
+    return {
+      supported: true,
+      hash,
+      widths,
+      zwjFlagRatio,
+      hasColorPixels: colorPixels > 0,
+    };
+  } catch {
+    return { supported: false, hash: null, widths: {}, zwjFlagRatio: null, hasColorPixels: null };
+  }
+}
+
 export async function runHardwareProbes(
   onStage?: (stage: string) => void,
 ): Promise<HardwareSubmission> {
@@ -2005,16 +3710,18 @@ export async function runHardwareProbes(
 
   const canvas = collectCanvasProbe();
   const fontsAndRects = await collectFontsAndRectsProbe();
+  const formControls = collectFormControlsProbe();
+  const emojiProbe = collectEmojiProbe();
   const platformEstimate = collectPlatformEstimateProbe();
-  const mediaCodecs = collectMediaCodecsProbe();
   const svgMetrics = collectSvgMetricsProbe();
   const cssSystemStyles = collectCssSystemStylesProbe();
 
-  const [webgl, audio, osEnv, keyboardLayout] = await Promise.all([
+  const [webgl, audio, osEnv, keyboardLayout, mediaCodecs] = await Promise.all([
     collectWebGlGpuProbe(),
     collectAudioProbe(),
     collectOsEnvProbe(),
     collectKeyboardLayoutProbe(),
+    collectMediaCodecsProbe(),
   ]);
 
   const resistance = await collectResistanceProbe();
@@ -2026,6 +3733,8 @@ export async function runHardwareProbes(
     webgl,
     audio,
     fontsAndRects,
+    formControls,
+    emojiProbe,
     osEnv,
     platformEstimate,
     mediaCodecs,

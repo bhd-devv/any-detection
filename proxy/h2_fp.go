@@ -29,25 +29,35 @@ var h2Preface = []byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
 // RequestFingerprint — відбиток конкретного HTTP-запиту (HTTP/1.1-запит або
 // HTTP/2-потік). JA4H завжди прив'язаний до запиту, а не до з'єднання.
 type RequestFingerprint struct {
-	HTTPVersion string
-	Method      string
-	Path        string
-	StreamID    uint32
-	PseudoOrder string
-	JA4H        string
-	HeaderOrder string
+	HTTPVersion       string
+	Method            string
+	Path              string
+	StreamID          uint32
+	PseudoOrder       string
+	HeaderPriority    string
+	JA4H              string
+	HeaderOrder       string
+	HasTeTrailers     bool
+	HpackLiteralCount int
+	HpackHuffmanCount int
 }
 
 // H2Fingerprint — сумісний зведений відбиток: рівень з'єднання (SETTINGS,
 // WINDOW_UPDATE, PRIORITY, порядок псевдозаголовків першого потоку) та
 // JA4H першого запиту.
 type H2Fingerprint struct {
-	HTTPVersion string
-	AkamaiFP    string
-	AkamaiHash  string
-	PseudoOrder string
-	JA4H        string
-	HeaderOrder string
+	HTTPVersion           string
+	AkamaiFP              string
+	AkamaiHash            string
+	PseudoOrder           string
+	HeaderPriority        string
+	JA4H                  string
+	HeaderOrder           string
+	InitialWindowSize     uint32
+	HasInitialWindowSize  bool
+	ConnWindowUpdateCount int
+	StreamWindowUpdateCount int
+	StreamWindowUpdates   string
 }
 
 type snoopMode int
@@ -81,16 +91,23 @@ type h2SnooperConn struct {
 	h1StopAfterIt bool
 
 	// HTTP/2 connection-level
-	settings      string
-	gotSettings   bool
-	windowUpdate  string
-	priorities    []string
-	firstPseudo   string
-	firstHeaders  bool
-	hdec          *hpack.Decoder
-	collecting    bool
-	collectStream uint32
-	block         []byte
+	settings                string
+	gotSettings             bool
+	initialWindowSize       uint32
+	hasInitialWindowSize    bool
+	windowUpdate            string
+	connWindowUpdateCount   int
+	streamWindowUpdateCount int
+	streamWindowUpdates     []string
+	priorities              []string
+	firstPseudo        string
+	firstHeaderPrio    string
+	collectHeaderPrio  string
+	firstHeaders       bool
+	hdec               *hpack.Decoder
+	collecting         bool
+	collectStream      uint32
+	block              []byte
 
 	first   *RequestFingerprint
 	pending []*RequestFingerprint
@@ -135,6 +152,7 @@ func (s *h2SnooperConn) Fingerprint() *H2Fingerprint {
 		out.HTTPVersion = s.first.HTTPVersion
 		out.JA4H = s.first.JA4H
 		out.HeaderOrder = s.first.HeaderOrder
+		out.HeaderPriority = s.first.HeaderPriority
 	}
 	if s.mode == modeH2 || s.gotSettings {
 		out.HTTPVersion = "HTTP/2.0"
@@ -144,6 +162,16 @@ func (s *h2SnooperConn) Fingerprint() *H2Fingerprint {
 		out.AkamaiFP = akamai
 		out.AkamaiHash = hash
 		out.PseudoOrder = s.firstPseudo
+		if out.HeaderPriority == "" {
+			out.HeaderPriority = s.firstHeaderPrio
+		}
+		out.InitialWindowSize = s.initialWindowSize
+		out.HasInitialWindowSize = s.hasInitialWindowSize
+	}
+	out.ConnWindowUpdateCount = s.connWindowUpdateCount
+	out.StreamWindowUpdateCount = s.streamWindowUpdateCount
+	if len(s.streamWindowUpdates) > 0 {
+		out.StreamWindowUpdates = strings.Join(s.streamWindowUpdates, ",")
 	}
 	if out.AkamaiFP == "" && out.JA4H == "" {
 		return nil
@@ -446,14 +474,28 @@ func (s *h2SnooperConn) parseH2FrameLocked() bool {
 				id := binary.BigEndian.Uint16(payload[i : i+2])
 				val := binary.BigEndian.Uint32(payload[i+2 : i+6])
 				parts = append(parts, fmt.Sprintf("%d:%d", id, val))
+				if id == 4 { // SETTINGS_INITIAL_WINDOW_SIZE
+					s.initialWindowSize = val
+					s.hasInitialWindowSize = true
+				}
 			}
 			s.settings = strings.Join(parts, ";")
 			s.gotSettings = true
 		}
 	case 0x08: // WINDOW_UPDATE
-		if streamID == 0 && len(payload) >= 4 && s.windowUpdate == "" {
+		if len(payload) >= 4 {
 			inc := binary.BigEndian.Uint32(payload[0:4]) & 0x7fffffff
-			s.windowUpdate = fmt.Sprintf("%d", inc)
+			if streamID == 0 {
+				s.connWindowUpdateCount++
+				if s.windowUpdate == "" {
+					s.windowUpdate = fmt.Sprintf("%d", inc)
+				}
+			} else {
+				s.streamWindowUpdateCount++
+				if len(s.streamWindowUpdates) < 6 {
+					s.streamWindowUpdates = append(s.streamWindowUpdates, fmt.Sprintf("%d", inc))
+				}
+			}
 		}
 	case 0x02: // PRIORITY — лише фрейми до першого HEADERS (Akamai FP)
 		if !s.firstHeaders && len(payload) >= 5 {
@@ -472,13 +514,14 @@ func (s *h2SnooperConn) parseH2FrameLocked() bool {
 			s.mode = modeOff
 			return false
 		}
-		fragment := stripH2HeadersPayload(payload, flags)
+		fragment, headerPrio := stripH2HeadersPayload(payload, flags)
 		if fragment == nil {
 			s.mode = modeOff
 			return false
 		}
 		s.block = append(s.block[:0], fragment...)
 		s.collectStream = streamID
+		s.collectHeaderPrio = headerPrio
 		if flags&0x04 != 0 { // END_HEADERS
 			return s.finishHeaderBlockLocked()
 		}
@@ -510,6 +553,7 @@ func (s *h2SnooperConn) finishHeaderBlockLocked() bool {
 	seen := map[string]bool{}
 	method := ""
 	path := ""
+	hasTeTrailers := false
 
 	s.hdec.SetEmitFunc(func(f hpack.HeaderField) {
 		if strings.HasPrefix(f.Name, ":") {
@@ -523,9 +567,13 @@ func (s *h2SnooperConn) finishHeaderBlockLocked() bool {
 				seen[letter] = true
 				order = append(order, letter)
 			}
+		} else if strings.EqualFold(f.Name, "te") && strings.EqualFold(strings.TrimSpace(f.Value), "trailers") {
+			hasTeTrailers = true
 		}
 		wireHeaders = append(wireHeaders, WireHeader{Name: f.Name, Value: f.Value})
 	})
+	hpackLiterals, hpackHuffman := inspectHpackHuffman(s.block)
+
 	_, err := s.hdec.Write(s.block)
 	if err == nil {
 		err = s.hdec.Close()
@@ -546,6 +594,7 @@ func (s *h2SnooperConn) finishHeaderBlockLocked() bool {
 	if !s.firstHeaders {
 		s.firstHeaders = true
 		s.firstPseudo = pseudo
+		s.firstHeaderPrio = s.collectHeaderPrio
 	}
 
 	ja4h, headerOrder := computeJA4H(&JA4HRequest{
@@ -555,38 +604,144 @@ func (s *h2SnooperConn) finishHeaderBlockLocked() bool {
 		Headers: wireHeaders,
 	})
 	s.pushLocked(&RequestFingerprint{
-		HTTPVersion: "HTTP/2.0",
-		Method:      method,
-		Path:        path,
-		StreamID:    s.collectStream,
-		PseudoOrder: pseudo,
-		JA4H:        ja4h,
-		HeaderOrder: headerOrder,
+		HTTPVersion:       "HTTP/2.0",
+		Method:            method,
+		Path:              path,
+		StreamID:          s.collectStream,
+		PseudoOrder:       pseudo,
+		HeaderPriority:    s.collectHeaderPrio,
+		JA4H:              ja4h,
+		HeaderOrder:       headerOrder,
+		HasTeTrailers:     hasTeTrailers,
+		HpackLiteralCount: hpackLiterals,
+		HpackHuffmanCount: hpackHuffman,
 	})
+	s.collectHeaderPrio = ""
 	return true
 }
 
-func stripH2HeadersPayload(payload []byte, flags byte) []byte {
+func stripH2HeadersPayload(payload []byte, flags byte) ([]byte, string) {
 	start := 0
 	end := len(payload)
 	if flags&0x08 != 0 { // PADDED
 		if start >= end {
-			return nil
+			return nil, ""
 		}
 		padLen := int(payload[start])
 		start++
 		if end-start < padLen {
-			return nil
+			return nil, ""
 		}
 		end -= padLen
 	}
+	headerPrio := ""
 	if flags&0x20 != 0 { // PRIORITY
 		if end-start < 5 {
-			return nil
+			return nil, ""
 		}
+		rawDep := binary.BigEndian.Uint32(payload[start : start+4])
+		excl := 0
+		if rawDep&0x80000000 != 0 {
+			excl = 1
+		}
+		dep := rawDep & 0x7fffffff
+		weight := int(payload[start+4]) + 1
+		headerPrio = fmt.Sprintf("%d:%d:%d", excl, dep, weight)
 		start += 5
 	}
-	return payload[start:end]
+	return payload[start:end], headerPrio
+}
+
+func decodeHpackInt(b []byte, pos int, prefixBits uint8) (uint64, int, bool) {
+	if pos >= len(b) || prefixBits == 0 || prefixBits > 8 {
+		return 0, pos, false
+	}
+	mask := uint64((1 << prefixBits) - 1)
+	val := uint64(b[pos]) & mask
+	pos++
+	if val < mask {
+		return val, pos, true
+	}
+	var shift uint8
+	for pos < len(b) {
+		octet := b[pos]
+		pos++
+		val += uint64(octet&0x7f) << shift
+		if octet&0x80 == 0 {
+			return val, pos, true
+		}
+		shift += 7
+		if shift > 56 {
+			return 0, pos, false
+		}
+	}
+	return 0, pos, false
+}
+
+func readHpackStringMeta(b []byte, pos int) (huffman bool, next int, ok bool) {
+	if pos >= len(b) {
+		return false, pos, false
+	}
+	huffman = (b[pos] & 0x80) != 0
+	slen, afterLen, lenOk := decodeHpackInt(b, pos, 7)
+	if !lenOk || slen > uint64(len(b)-afterLen) {
+		return false, pos, false
+	}
+	return huffman, afterLen + int(slen), true
+}
+
+// inspectHpackHuffman підраховує кількість строкових літералів (імен без
+// індексу та значень) і частку з них, закодованих за Хаффманом (RFC 7541 §5.2).
+func inspectHpackHuffman(block []byte) (literals, huffman int) {
+	pos := 0
+	for pos < len(block) {
+		first := block[pos]
+		switch {
+		case first&0x80 != 0: // Indexed Header Field
+			_, next, ok := decodeHpackInt(block, pos, 7)
+			if !ok {
+				return literals, huffman
+			}
+			pos = next
+		case first&0xe0 == 0x20: // Dynamic Table Size Update
+			_, next, ok := decodeHpackInt(block, pos, 5)
+			if !ok {
+				return literals, huffman
+			}
+			pos = next
+		default:
+			prefix := uint8(4)
+			if first&0x40 != 0 {
+				prefix = 6
+			}
+			idx, next, ok := decodeHpackInt(block, pos, prefix)
+			if !ok {
+				return literals, huffman
+			}
+			pos = next
+			if idx == 0 {
+				h, afterName, okName := readHpackStringMeta(block, pos)
+				if !okName {
+					return literals, huffman
+				}
+				literals++
+				if h {
+					huffman++
+				}
+				pos = afterName
+			}
+			h, afterVal, okVal := readHpackStringMeta(block, pos)
+			if !okVal {
+				return literals, huffman
+			}
+			literals++
+			if h {
+				huffman++
+			}
+			pos = afterVal
+		}
+	}
+	return literals, huffman
 }
 
 func nameToPseudoLetter(name string) string {

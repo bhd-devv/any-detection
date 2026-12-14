@@ -59,17 +59,53 @@ const realmSnapshotSchema = z.object({
   error: z.string().optional(),
   userAgent: z.string().nullable(),
   platform: z.string().nullable(),
+  oscpu: z.string().nullable().optional(),
   hardwareConcurrency: z.number().nullable(),
   deviceMemory: z.number().nullable(),
   languages: strArr,
   language: z.string().nullable(),
   timezone: z.string().nullable(),
   timezoneOffsetMinutes: z.number().nullable(),
+  temporalTimeZone: z.string().nullable().optional(),
+  temporalOffsetMinutes: z.number().nullable().optional(),
+  screen: z
+    .object({
+      width: z.number(),
+      height: z.number(),
+      availWidth: z.number(),
+      availHeight: z.number(),
+      colorDepth: z.number(),
+      devicePixelRatio: z.number(),
+    })
+    .nullable()
+    .optional(),
   locale: z.string().nullable(),
   webgl: webGlInfoSchema,
   webdriver: z.boolean().nullable(),
   hasWebdriverProp: z.boolean(),
   userAgentData: workerUaDataSchema.optional(),
+  httpEcho: z
+    .object({
+      ok: z.boolean(),
+      ua: z.string().nullable(),
+      secChUa: z.string().nullable(),
+      secChPlatform: z.string().nullable(),
+      secChMobile: z.string().nullable(),
+      acceptLanguage: z.string().nullable(),
+      secFetchDest: z.string().nullable().optional(),
+    })
+    .nullable()
+    .optional(),
+  workerIntegrity: z
+    .object({
+      evalToStringLength: z.number().nullable(),
+      errorStackStyle: z.enum(["v8", "at_symbol", "other"]),
+      fnToStringNative: z.boolean().nullable(),
+      navigatorUaGetterNative: z.boolean().nullable(),
+      navigatorOwnProps: strArr,
+    })
+    .nullable()
+    .optional(),
 });
 
 const apiIntegrityEntrySchema = z.object({
@@ -86,6 +122,8 @@ const apiIntegrityEntrySchema = z.object({
   actualName: z.string().nullable(),
   lengthValid: z.boolean(),
   actualLength: z.number().nullable(),
+  nameDescriptorValid: z.boolean().nullable().optional(),
+  lengthDescriptorValid: z.boolean().nullable().optional(),
   illegalReceiverThrowsTypeError: z.boolean().nullable(),
   descriptorConfigurable: z.boolean().nullable(),
   cyclicProtoCaught: z.boolean().nullable(),
@@ -101,8 +139,11 @@ const lieDetectionSchema = z.object({
     main: realmSnapshotSchema,
     iframe: realmSnapshotSchema,
     behemothIframe: realmSnapshotSchema.optional(),
+    srcdocIframe: realmSnapshotSchema.optional(),
     worker: realmSnapshotSchema,
+    nestedWorker: realmSnapshotSchema.optional(),
     sharedWorker: realmSnapshotSchema,
+    serviceWorker: realmSnapshotSchema.optional(),
   }),
   prototypes: z.object({
     fnToStringHealthy: z.boolean(),
@@ -123,16 +164,51 @@ const lieDetectionSchema = z.object({
     model: z.string().nullable(),
     uaFullVersion: z.string().nullable(),
     fullVersionList: z.array(brandVersionSchema),
+    wow64: z.boolean().nullable().optional(),
+    formFactors: strArr.optional(),
     error: z.string().optional(),
   }),
   intl: z.object({
     locale: z.string().nullable(),
     timeZone: z.string().nullable(),
+    temporalTimeZone: z.string().nullable().optional(),
+    temporalOffsetMinutes: z.number().nullable().optional(),
     calendar: z.string().nullable(),
     numberingSystem: z.string().nullable(),
   }),
+  intlBuild: z
+    .object({
+      supportedTimeZonesCount: z.number().nullable(),
+      hasEuropeKyiv: z.boolean().nullable(),
+      displayNameUs: z.string().nullable(),
+      datePartsCount: z.number().nullable(),
+      timeZoneNameLong: z.string().nullable(),
+    })
+    .optional(),
   navigatorUserAgent: z.string(),
   navigatorLanguages: strArr,
+  navigatorIdentity: z
+    .object({
+      platform: z.string(),
+      vendor: z.string(),
+      productSub: z.string(),
+      oscpu: z.string().nullable(),
+      buildID: z.string().nullable(),
+    })
+    .optional(),
+  crossIntl: z
+    .object({
+      dateTimeFormat: z.string().nullable(),
+      numberFormat: z.string().nullable(),
+      collator: z.string().nullable(),
+      pluralRules: z.string().nullable(),
+      relativeTimeFormat: z.string().nullable(),
+      listFormat: z.string().nullable(),
+      segmenter: z.string().nullable().optional(),
+      durationFormat: z.string().nullable().optional(),
+    })
+    .optional(),
+  clockOriginDriftMs: z.number().nullable().optional(),
   versionFeatures: z.record(z.string().max(64), z.boolean()).optional(),
 });
 
@@ -142,6 +218,16 @@ const hardwareSchema = z.object({
       mainHash: z.string().max(16).nullable(),
       workerHash: z.string().max(16).nullable(),
       roundtripHash: z.string().max(16).nullable(),
+      blobRoundtripHash: z.string().max(16).nullable().optional(),
+      textMetrics: z
+        .object({
+          hash: z.string().max(32).nullable(),
+          repeatDiff: z.number(),
+          width: z.number(),
+          actualBoundingBoxAscent: z.number(),
+          actualBoundingBoxDescent: z.number(),
+        })
+        .optional(),
       workerError: z.string().max(300).optional(),
     })
     .optional(),
@@ -155,6 +241,10 @@ const hardwareSchema = z.object({
     solidColorNoisePixels: z.number(),
     solidColorTotalPixels: z.number(),
     solidDataUrlStable: z.boolean(),
+    clearRectNoisePixels: z.number().optional(),
+    putImageDataDiffPixels: z.number().optional(),
+    isPointInPathValid: z.boolean().nullable().optional(),
+    colorSpace: z.string().max(32).nullable().optional(),
     error: z.string().optional(),
   }),
   webgl: z.object({
@@ -166,16 +256,42 @@ const hardwareSchema = z.object({
     unmaskedRenderer: z.string().nullable(),
     extensionsCount: z.number(),
     sampleExtensions: strArr,
+    compressedTextureFormats: strArr.optional(),
     maxTextureSize: z.number().nullable(),
     maxRenderbufferSize: z.number().nullable(),
     maxViewportDims: z.tuple([z.number(), z.number()]).nullable(),
     maxVertexAttribs: z.number().nullable(),
     maxCombinedTextureUnits: z.number().nullable(),
+    maxSamples: z.number().nullable().optional(),
+    aliasedLineWidthRange: z.tuple([z.number(), z.number()]).nullable().optional(),
+    maxAnisotropy: z.number().nullable().optional(),
+    maxCubeMapTextureSize: z.number().nullable().optional(),
+    maxColorAttachments: z.number().nullable().optional(),
     shaderPrecision: z.object({
       vertexHighFloat: z.string().nullable(),
       fragmentHighFloat: z.string().nullable(),
       fragmentMediumFloat: z.string().nullable(),
     }),
+    gl1UnmaskedVendor: z.string().nullable().optional(),
+    gl1UnmaskedRenderer: z.string().nullable().optional(),
+    gl2UnmaskedVendor: z.string().nullable().optional(),
+    gl2UnmaskedRenderer: z.string().nullable().optional(),
+    gl1Gl2Mismatch: z.boolean().optional(),
+    readPixelsProbe: z
+      .object({
+        supported: z.boolean(),
+        hash1: z.string().nullable(),
+        hash2: z.string().nullable(),
+        dataUrlHash: z.string().nullable(),
+        workerHash: z.string().nullable().optional(),
+        workerNonEmpty: z.boolean().nullable().optional(),
+        workerError: z.string().optional(),
+        stable: z.boolean(),
+        nonEmpty: z.boolean(),
+        readPixelsVsDataUrlDiffCount: z.number().optional(),
+        readPixelsVsDataUrlMaxDelta: z.number().optional(),
+      })
+      .optional(),
     webgpu: z.object({
       supported: z.boolean(),
       adapterAvailable: z.boolean(),
@@ -184,6 +300,37 @@ const hardwareSchema = z.object({
       device: z.string().nullable(),
       description: z.string().nullable(),
       isFallbackAdapter: z.boolean().nullable(),
+      features: strArr.optional(),
+      maxTextureDimension2D: z.number().nullable().optional(),
+      limits: z
+        .object({
+          maxTextureDimension2D: z.number().nullable(),
+          maxBufferSize: z.number().nullable(),
+          maxStorageBufferBindingSize: z.number().nullable(),
+          maxBindGroups: z.number().nullable(),
+          maxComputeWorkgroupSizeX: z.number().nullable(),
+          maxColorAttachments: z.number().nullable(),
+          minUniformBufferOffsetAlignment: z.number().nullable(),
+        })
+        .nullable()
+        .optional(),
+      workerVendor: z.string().nullable().optional(),
+      workerArchitecture: z.string().nullable().optional(),
+      workerFeaturesCount: z.number().nullable().optional(),
+      workerLimitsMismatch: z.boolean().optional(),
+      workerMismatch: z.boolean().optional(),
+      preferredCanvasFormat: z.string().max(32).nullable().optional(),
+      workerPreferredCanvasFormat: z.string().max(32).nullable().optional(),
+      computeProbe: z
+        .object({
+          supported: z.boolean(),
+          passed: z.boolean(),
+          firstElement: z.number().nullable(),
+          lastElement: z.number().nullable(),
+          durationMs: z.number().nullable(),
+          error: z.string().max(300).optional(),
+        })
+        .optional(),
       error: z.string().optional(),
     }),
   }),
@@ -191,6 +338,10 @@ const hardwareSchema = z.object({
     supported: z.boolean(),
     sampleRate: z.number().nullable(),
     maxChannelCount: z.number().nullable(),
+    hardwareSampleRate: z.number().nullable().optional(),
+    hardwareMaxChannelCount: z.number().nullable().optional(),
+    baseLatency: z.number().nullable().optional(),
+    outputLatency: z.number().nullable().optional(),
     hash1: z.string().nullable(),
     hash2: z.string().nullable(),
     sum1: z.number().nullable(),
@@ -199,13 +350,26 @@ const hardwareSchema = z.object({
     maxSampleDiff: z.number(),
     copyFromChannelDiffCount: z.number(),
     analyserSilentUniqueCount: z.number().nullable(),
+    iframeHash: z.string().max(32).nullable().optional(),
+    iframeMismatch: z.boolean().optional(),
     error: z.string().optional(),
   }),
   fontsAndRects: z.object({
     detectedFonts: strArr,
     windowsFonts: strArr,
+    win11Fonts: strArr.optional(),
     macosFonts: strArr,
     linuxFonts: strArr,
+    androidFonts: strArr.optional(),
+    multiScriptFallback: z
+      .record(z.string(), z.object({ width: z.number(), height: z.number() }))
+      .optional(),
+    domCrossCheck: z
+      .object({
+        tested: z.number(),
+        mismatches: strArr,
+      })
+      .optional(),
     totalTested: z.number(),
     clientRects: z.object({
       measured: z.boolean().optional(),
@@ -214,6 +378,8 @@ const hardwareSchema = z.object({
       repeatMaxDelta: z.number(),
       twinDiffCount: z.number(),
       twinMaxDelta: z.number(),
+      rangeDiffCount: z.number().optional(),
+      rangeMaxDelta: z.number().optional(),
       sampleRect: z
         .object({
           width: z.number(),
@@ -228,6 +394,8 @@ const hardwareSchema = z.object({
       loaded: z.boolean().optional(),
       total: z.number(),
       localCount: z.number(),
+      defaultVoiceName: z.string().max(200).nullable().optional(),
+      defaultVoiceLang: z.string().max(64).nullable().optional(),
       sampleNames: strArr,
       windowsMatches: strArr,
       appleMatches: strArr,
@@ -245,8 +413,23 @@ const hardwareSchema = z.object({
       outerWidth: z.number(),
       outerHeight: z.number(),
       devicePixelRatio: z.number(),
+      availTop: z.number().optional(),
+      availLeft: z.number().optional(),
+      orientationType: z.string().nullable().optional(),
+      deviceWidthMatches: z.boolean().nullable().optional(),
+      dprMatches: z.boolean().nullable().optional(),
+      colorDepthMatches: z.boolean().nullable().optional(),
       documentHidden: z.boolean().optional(),
     }),
+    scrollbarWidth: z.number().nullable().optional(),
+    mediaCapabilities: z
+      .object({
+        supported: z.boolean(),
+        h264PowerEfficient: z.boolean().nullable(),
+        vp9PowerEfficient: z.boolean().nullable(),
+        av1PowerEfficient: z.boolean().nullable(),
+      })
+      .optional(),
     jsEngine: z.object({
       detectedEngine: z.enum(["v8", "spidermonkey", "other", "unknown"]),
       evalToStringLength: z.number(),
@@ -261,20 +444,42 @@ const hardwareSchema = z.object({
         cbrt: z.number(),
         log1p: z.number(),
       }),
+      mathTanh: z.number().optional(),
+      cssTrigSin: z.number().nullable().optional(),
+      cssTrigTan: z.number().nullable().optional(),
       nullPropertyError: z.string().nullable(),
       hasToSource: z.boolean(),
+      errorStackTraceLimit: z.number().nullable().optional(),
+      hasNavigatorTaintEnabled: z.boolean().optional(),
     }),
     hardware: z.object({
       hardwareConcurrency: z.number().nullable(),
       deviceMemory: z.number().nullable(),
       maxTouchPoints: z.number(),
+      hasGetBattery: z.boolean().optional(),
+      jsHeapSizeLimit: z.number().nullable().optional(),
+      storageQuotaBytes: z.number().nullable().optional(),
+      storageUsageBytes: z.number().nullable().optional(),
     }),
+    cpuBenchmark: z
+      .object({
+        supported: z.boolean(),
+        claimedCores: z.number(),
+        workersSpawned: z.number(),
+        singleMs: z.number().nullable(),
+        parallelMs: z.number().nullable(),
+        effectiveCores: z.number().nullable(),
+        skippedReason: z.string().max(200).optional(),
+      })
+      .optional(),
     mediaDevices: z.object({
       supported: z.boolean(),
       audioInput: z.number(),
       videoInput: z.number(),
       audioOutput: z.number(),
       total: z.number(),
+      duplicateGroupIdAcrossKinds: z.boolean().optional(),
+      nonEmptyGroupIdCount: z.number().optional(),
       error: z.string().optional(),
     }),
     cssMedia: z.object({
@@ -285,8 +490,33 @@ const hardwareSchema = z.object({
       colorGamut: z.enum(["rec2020", "p3", "srgb", "none"]),
       prefersColorScheme: z.enum(["dark", "light", "no-preference"]),
       forcedColors: z.enum(["active", "none"]),
+      dynamicRange: z.enum(["high", "standard"]).nullable().optional(),
+      videoDynamicRange: z.enum(["high", "standard"]).nullable().optional(),
+      update: z.enum(["fast", "slow", "none"]).nullable().optional(),
+      scripting: z.enum(["enabled", "initial-only", "none"]).nullable().optional(),
+      prefersContrast: z.enum(["more", "less", "custom", "no-preference"]).nullable().optional(),
     }),
   }),
+  formControls: z
+    .object({
+      supported: z.boolean(),
+      hash: z.string().nullable(),
+      controls: z.record(
+        z.string(),
+        z.object({ w: z.number(), h: z.number(), font: z.string() }),
+      ),
+      zeroSizedControls: strArr,
+    })
+    .optional(),
+  emojiProbe: z
+    .object({
+      supported: z.boolean(),
+      hash: z.string().nullable(),
+      widths: z.record(z.string(), z.number()),
+      zwjFlagRatio: z.number().nullable(),
+      hasColorPixels: z.boolean().nullable(),
+    })
+    .optional(),
   platformEstimate: z.object({
     isBlink: z.boolean(),
     isSecureContext: z.boolean(),
@@ -323,6 +553,18 @@ const hardwareSchema = z.object({
     supportsVp8: z.boolean(),
     rtcVideoCodecCount: z.number().nullable(),
     rtcAudioCodecCount: z.number().nullable(),
+    rtcVideoMimeTypes: strArr.optional(),
+    rtcH264Profiles: strArr.optional(),
+    rtcHasAv1: z.boolean().optional(),
+    rtcHasHevc: z.boolean().optional(),
+    webcodecs: z
+      .object({
+        supported: z.boolean(),
+        decodeHw: z.record(z.string().max(16), z.boolean()),
+        decodeSw: z.record(z.string().max(16), z.boolean()),
+        encodeHw: z.record(z.string().max(16), z.boolean()),
+      })
+      .optional(),
   }),
   svgMetrics: z.object({
     supported: z.boolean(),
@@ -377,7 +619,10 @@ const automationSchema = z.object({
     exposeFunctionLeaks: strArr,
     cdpBindingGlobals: strArr,
     artifacts: strArr,
+    firefoxAutomationArtifacts: strArr.optional(),
     documentAttributes: strArr,
+    protoWebdriverDescValid: z.boolean().nullable().optional(),
+    protoWebdriverIssues: strArr.optional(),
   }),
   cdp: z.object({
     runtimeEnableDetected: z.boolean(),
@@ -386,6 +631,7 @@ const automationSchema = z.object({
     prepareStackTraceSkipped: z.boolean(),
     errorNameGetterCount: z.number(),
     extraNameLookupsDetected: z.boolean(),
+    domElementIdGetterTriggered: z.boolean().optional(),
     sourceUrlLeaks: strArr,
     bareSourceUrlFiles: strArr,
     documentInterception: z.object({
@@ -402,6 +648,16 @@ const automationSchema = z.object({
       disabled: z.boolean(),
       error: z.string().optional(),
     }),
+    navTiming: z
+      .object({
+        supported: z.boolean(),
+        fetchStart: z.number().nullable(),
+        responseEnd: z.number().nullable(),
+        transferSize: z.number().nullable(),
+        duration: z.number().nullable().optional(),
+        anomalous: z.boolean(),
+      })
+      .optional(),
   }),
   headlessEnv: z.object({
     isChromium: z.boolean(),
@@ -414,6 +670,35 @@ const automationSchema = z.object({
     pluginOverflowValid: z.boolean().nullable(),
     pluginSelfRefValid: z.boolean().nullable(),
     pdfViewerEnabled: z.boolean().nullable(),
+    pluginNames: strArr.optional(),
+    mimeTypesCount: z.number().optional(),
+    mimeTypeNames: strArr.optional(),
+    mozInnerScreen: z
+      .object({
+        innerScreenX: z.number(),
+        innerScreenY: z.number(),
+        screenX: z.number(),
+        screenY: z.number(),
+        outerWidth: z.number(),
+        outerHeight: z.number(),
+        innerWidth: z.number(),
+        innerHeight: z.number(),
+        documentHidden: z.boolean(),
+      })
+      .nullable()
+      .optional(),
+    rafCadence: z
+      .object({
+        supported: z.boolean(),
+        skippedHidden: z.boolean(),
+        framesCount: z.number(),
+        meanDtMs: z.number().nullable(),
+        stdDtMs: z.number().nullable(),
+        minDtMs: z.number().nullable(),
+        maxDtMs: z.number().nullable(),
+        subMsCount: z.number(),
+      })
+      .optional(),
     anyPointerValues: strArr,
     viewportWidth: z.number(),
     viewportHeight: z.number(),
@@ -428,6 +713,19 @@ const automationSchema = z.object({
     userAgentDataMobile: z.boolean().nullable(),
     userAgentDataBrands: strArr,
     userAgentDataFullBrands: strArr,
+    windowChromeShape: z
+      .object({
+        present: z.boolean(),
+        ownKeysCount: z.number(),
+        hasApp: z.boolean(),
+        hasCsi: z.boolean(),
+        hasLoadTimes: z.boolean(),
+        hasRuntime: z.boolean(),
+        csiNative: z.boolean().nullable(),
+        hasRuntimeOnMessage: z.boolean().optional(),
+        hasRuntimeConnect: z.boolean().optional(),
+      })
+      .optional(),
   }),
   permissions: z.object({
     notificationPermission: z.enum([
@@ -443,6 +741,13 @@ const automationSchema = z.object({
       "unsupported",
       "error",
     ]),
+    matrix: z
+      .record(
+        z.string(),
+        z.enum(["granted", "prompt", "denied", "type_error", "error"]),
+      )
+      .optional(),
+    invalidPermAccepted: z.boolean().optional(),
     error: z.string().optional(),
   }),
   behavior: z.object({
@@ -456,6 +761,7 @@ const automationSchema = z.object({
     coordLeakCount: z.number(),
     clickCoordLeak: z.boolean(),
     clickWithoutMouseMove: z.boolean(),
+    clickDocumentHasFocus: z.boolean().nullable().optional(),
     clickStackLeaks: strArr,
     clickBareStackFiles: strArr,
     mouse: z.object({
@@ -468,6 +774,15 @@ const automationSchema = z.object({
       speedCv: z.number().nullable(),
       accelSignChanges: z.number(),
       dtStdMs: z.number().nullable(),
+      movementZeroCount: z.number().optional(),
+      movementTotalCount: z.number().optional(),
+      coalescedMovesTotal: z.number().optional(),
+      coalescedMultiCount: z.number().optional(),
+      coalescedZeroCount: z.number().optional(),
+      maxCoalescedLen: z.number().optional(),
+      pointerDownCount: z.number().optional(),
+      pointerDownZeroPressureCount: z.number().optional(),
+      maxEventTimeDriftMs: z.number().nullable().optional(),
     }),
     touchEventsCount: z.number(),
     scrollEventsCount: z.number(),
@@ -476,6 +791,9 @@ const automationSchema = z.object({
       meanIntervalMs: z.number().nullable(),
       stdIntervalMs: z.number().nullable(),
       minIntervalMs: z.number().nullable(),
+      dwellCount: z.number().optional(),
+      meanDwellMs: z.number().nullable().optional(),
+      stdDwellMs: z.number().nullable().optional(),
     }),
   }),
 });
@@ -503,7 +821,17 @@ const submissionSchema = z.object({
       )
       .max(64)
       .optional(),
+    relatedAddresses: strArr.optional(),
+    iframePublicIps: strArr.optional(),
+    iframeMismatch: z.boolean().optional(),
     gatheringStatus: z.enum(["complete", "timeout", "offer_error"]).optional(),
+    sdpEngine: z.enum(["chrome", "firefox", "unknown"]).optional(),
+    sdpOrigin: z.string().max(200).nullable().optional(),
+    sdpHasMsidSemanticWms: z.boolean().nullable().optional(),
+    sdpIceUfragLen: z.number().nullable().optional(),
+    sdpIceUfragHexOnly: z.boolean().nullable().optional(),
+    sdpIcePwdLen: z.number().nullable().optional(),
+    sdpHasExtmapAllowMixed: z.boolean().nullable().optional(),
     error: z.string().optional(),
   }),
   dnsSession: z
@@ -522,7 +850,23 @@ const submissionSchema = z.object({
     timezone: z.string(),
     timezoneOffsetMinutes: z.number(),
     measuredAt: z.string().max(64).optional(),
+    janOffsetMinutes: z.number().nullable().optional(),
+    julOffsetMinutes: z.number().nullable().optional(),
+    dateStringTz: z.string().max(128).nullable().optional(),
     httpRttMs: z.number().min(0).max(60_000).nullable().optional(),
+    previousFingerprints: z
+      .object({
+        userAgent: z.string().max(1024),
+        webglRenderer: z.string().max(512).nullable(),
+        dpr: z.number(),
+        canvasHash: z.string().max(64).nullable(),
+        audioHash: z.string().max(64).nullable(),
+        webglReadPixelsHash: z.string().max(64).nullable(),
+        clientRectsHash: z.string().max(64).nullable(),
+        svgHash: z.string().max(64).nullable(),
+      })
+      .nullable()
+      .optional(),
   }),
   // Блоки валідуються окремо: помилка в одному не скасовує решту звіту.
   lieDetection: z.unknown().optional(),
@@ -653,11 +997,20 @@ export async function POST(request: Request) {
       })
     : [];
 
+  const rawChPlatformVer = request.headers.get("sec-ch-ua-platform-version");
+  const cleanChPlatformVer = rawChPlatformVer
+    ? rawChPlatformVer.replace(/^"+|"+$/g, "").trim() || null
+    : null;
   const hardwareChecks = supported && hardware
     ? analyzeHardwareSignals({
         claimedBrowser: uaSummary.browser,
         claimedOs: uaSummary.os,
         submission: hardware,
+        navigatorLanguages: lieDetection?.navigatorLanguages ?? body.clientContext.languages,
+        userAgent: body.clientContext.userAgent || httpUserAgent,
+        claimedPlatformVersion:
+          lieDetection?.userAgentData?.platformVersion ?? cleanChPlatformVer,
+        previousFingerprints: body.clientContext.previousFingerprints ?? null,
       })
     : [];
 
@@ -680,6 +1033,7 @@ export async function POST(request: Request) {
     httpIp,
     httpUserAgent,
     httpSecChUaPlatform,
+    httpHeaders: request.headers,
     clientContext: body.clientContext,
     tlsH2Tcp,
     ipIntel,

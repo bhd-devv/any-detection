@@ -29,6 +29,7 @@ import type {
   NetworkAnalysisReport,
   NetworkCategory,
   NetworkCheck,
+  PreviousFingerprintSnapshot,
 } from "@/modules/network/types";
 
 type LayerFilter =
@@ -213,6 +214,7 @@ interface StoredRun {
   rulesVersion: string;
   score: number;
   severities: Record<string, CheckSeverity>;
+  fingerprints?: PreviousFingerprintSnapshot;
 }
 
 const HISTORY_KEY = "antidetect.runs.v1";
@@ -237,12 +239,27 @@ function toStoredRun(report: NetworkAnalysisReport): StoredRun {
   ]) {
     for (const c of group) severities[c.id] = c.severity;
   }
+  const hw = report.raw.hardware;
+  const ua = report.raw.lieDetection?.navigatorUserAgent ?? "";
+  const fingerprints: PreviousFingerprintSnapshot | undefined = hw
+    ? {
+        userAgent: ua,
+        webglRenderer: hw.webgl.unmaskedRenderer ?? hw.webgl.renderer ?? null,
+        dpr: hw.osEnv.screen.devicePixelRatio,
+        canvasHash: hw.canvas.complexHash1 ?? null,
+        audioHash: hw.audio.hash1 ?? null,
+        webglReadPixelsHash: hw.webgl.readPixelsProbe?.hash1 ?? null,
+        clientRectsHash: hw.fontsAndRects.clientRects.hash ?? null,
+        svgHash: hw.svgMetrics.svgHash ?? null,
+      }
+    : undefined;
   return {
     runId: report.runId ?? report.timestamp,
     timestamp: report.timestamp,
     rulesVersion: report.rulesVersion,
     score: report.score,
     severities,
+    fingerprints,
   };
 }
 
@@ -563,10 +580,18 @@ export function NetworkScanner({ aiConfigured, aiModel }: NetworkScannerProps) {
           },
         );
 
+      const previousFingerprints = diagModeRef.current
+        ? null
+        : (loadHistory()[0]?.fingerprints ?? null);
+
       const [networkRes, lieRes, hwRes, autoRes] = await Promise.allSettled([
         track(
           "network",
-          runClientNetworkProbes({ tlsProbeUrl: configData.tlsProbeUrl, dnsSession }),
+          runClientNetworkProbes({
+            tlsProbeUrl: configData.tlsProbeUrl,
+            dnsSession,
+            previousFingerprints,
+          }),
         ),
         track("lieDetection", runLieDetectionProbes()),
         track("hardware", runHardwareProbes()),

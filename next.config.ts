@@ -9,6 +9,8 @@ const CLIENT_HINTS = [
   "Sec-CH-UA-Model",
   "Sec-CH-UA-Full-Version-List",
   "Sec-CH-UA-Bitness",
+  "Sec-CH-UA-WoW64",
+  "Sec-CH-UA-Form-Factors",
 ].join(", ");
 
 const VARY_HINTS = [
@@ -19,6 +21,19 @@ const VARY_HINTS = [
   "Sec-CH-UA-Arch",
   "Sec-CH-UA-Model",
   "Sec-CH-UA-Full-Version-List",
+  "Sec-CH-UA-Bitness",
+  "Sec-CH-UA-WoW64",
+  "Sec-CH-UA-Form-Factors",
+].join(", ");
+
+const CRITICAL_HINTS = [
+  "Sec-CH-UA-Platform-Version",
+  "Sec-CH-UA-Arch",
+  "Sec-CH-UA-Model",
+  "Sec-CH-UA-Full-Version-List",
+  "Sec-CH-UA-Bitness",
+  "Sec-CH-UA-WoW64",
+  "Sec-CH-UA-Form-Factors",
 ].join(", ");
 
 const nextConfig: NextConfig = {
@@ -34,8 +49,25 @@ const nextConfig: NextConfig = {
             value: CLIENT_HINTS,
           },
           {
+            key: "Critical-CH",
+            value: CRITICAL_HINTS,
+          },
+          {
             key: "Vary",
             value: VARY_HINTS,
+          },
+        ],
+      },
+      {
+        source: "/sw-probe.js",
+        headers: [
+          {
+            key: "Cache-Control",
+            value: "no-store",
+          },
+          {
+            key: "Service-Worker-Allowed",
+            value: "/sw-probe-scope/",
           },
         ],
       },

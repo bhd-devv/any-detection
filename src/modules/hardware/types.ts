@@ -8,6 +8,10 @@ export interface CanvasProbeData {
   solidColorNoisePixels: number;
   solidColorTotalPixels: number;
   solidDataUrlStable: boolean;
+  clearRectNoisePixels?: number;
+  putImageDataDiffPixels?: number;
+  isPointInPathValid?: boolean | null;
+  colorSpace?: string | null;
   error?: string;
 }
 
@@ -20,15 +24,39 @@ export interface WebGlGpuProbeData {
   unmaskedRenderer: string | null;
   extensionsCount: number;
   sampleExtensions: string[];
+  compressedTextureFormats?: string[];
   maxTextureSize: number | null;
   maxRenderbufferSize: number | null;
   maxViewportDims: [number, number] | null;
   maxVertexAttribs: number | null;
   maxCombinedTextureUnits: number | null;
+  maxSamples?: number | null;
+  aliasedLineWidthRange?: [number, number] | null;
+  maxAnisotropy?: number | null;
+  maxCubeMapTextureSize?: number | null;
+  maxColorAttachments?: number | null;
   shaderPrecision: {
     vertexHighFloat: string | null;
     fragmentHighFloat: string | null;
     fragmentMediumFloat: string | null;
+  };
+  gl1UnmaskedVendor?: string | null;
+  gl1UnmaskedRenderer?: string | null;
+  gl2UnmaskedVendor?: string | null;
+  gl2UnmaskedRenderer?: string | null;
+  gl1Gl2Mismatch?: boolean;
+  readPixelsProbe?: {
+    supported: boolean;
+    hash1: string | null;
+    hash2: string | null;
+    dataUrlHash: string | null;
+    workerHash?: string | null;
+    workerNonEmpty?: boolean | null;
+    workerError?: string;
+    stable: boolean;
+    nonEmpty: boolean;
+    readPixelsVsDataUrlDiffCount?: number;
+    readPixelsVsDataUrlMaxDelta?: number;
   };
   webgpu: {
     supported: boolean;
@@ -38,6 +66,32 @@ export interface WebGlGpuProbeData {
     device: string | null;
     description: string | null;
     isFallbackAdapter: boolean | null;
+    features?: string[];
+    maxTextureDimension2D?: number | null;
+    limits?: {
+      maxTextureDimension2D: number | null;
+      maxBufferSize: number | null;
+      maxStorageBufferBindingSize: number | null;
+      maxBindGroups: number | null;
+      maxComputeWorkgroupSizeX: number | null;
+      maxColorAttachments: number | null;
+      minUniformBufferOffsetAlignment: number | null;
+    } | null;
+    workerVendor?: string | null;
+    workerArchitecture?: string | null;
+    workerFeaturesCount?: number | null;
+    workerLimitsMismatch?: boolean;
+    workerMismatch?: boolean;
+    preferredCanvasFormat?: string | null;
+    workerPreferredCanvasFormat?: string | null;
+    computeProbe?: {
+      supported: boolean;
+      passed: boolean;
+      firstElement: number | null;
+      lastElement: number | null;
+      durationMs: number | null;
+      error?: string;
+    };
     error?: string;
   };
 }
@@ -46,6 +100,10 @@ export interface AudioProbeData {
   supported: boolean;
   sampleRate: number | null;
   maxChannelCount: number | null;
+  hardwareSampleRate?: number | null;
+  hardwareMaxChannelCount?: number | null;
+  baseLatency?: number | null;
+  outputLatency?: number | null;
   hash1: string | null;
   hash2: string | null;
   sum1: number | null;
@@ -54,14 +112,23 @@ export interface AudioProbeData {
   maxSampleDiff: number;
   copyFromChannelDiffCount: number;
   analyserSilentUniqueCount: number | null;
+  iframeHash?: string | null;
+  iframeMismatch?: boolean;
   error?: string;
 }
 
 export interface FontsRectsProbeData {
   detectedFonts: string[];
   windowsFonts: string[];
+  win11Fonts?: string[];
   macosFonts: string[];
   linuxFonts: string[];
+  androidFonts?: string[];
+  multiScriptFallback?: Record<string, { width: number; height: number }>;
+  domCrossCheck?: {
+    tested: number;
+    mismatches: string[];
+  };
   totalTested: number;
   clientRects: {
     /** false — вимірювання не відбулося (помилка DOM). */
@@ -71,6 +138,8 @@ export interface FontsRectsProbeData {
     repeatMaxDelta: number;
     twinDiffCount: number;
     twinMaxDelta: number;
+    rangeDiffCount?: number;
+    rangeMaxDelta?: number;
     sampleRect: { width: number; height: number } | null;
   };
 }
@@ -82,6 +151,8 @@ export interface OsEnvProbeData {
     loaded?: boolean;
     total: number;
     localCount: number;
+    defaultVoiceName?: string | null;
+    defaultVoiceLang?: string | null;
     sampleNames: string[];
     windowsMatches: string[];
     appleMatches: string[];
@@ -99,8 +170,21 @@ export interface OsEnvProbeData {
     outerWidth: number;
     outerHeight: number;
     devicePixelRatio: number;
+    availTop?: number;
+    availLeft?: number;
+    orientationType?: string | null;
+    deviceWidthMatches?: boolean | null;
+    dprMatches?: boolean | null;
+    colorDepthMatches?: boolean | null;
     /** Сторінка у фоновій вкладці: Chrome тоді віддає outerWidth/Height = 0. */
     documentHidden?: boolean;
+  };
+  scrollbarWidth?: number | null;
+  mediaCapabilities?: {
+    supported: boolean;
+    h264PowerEfficient: boolean | null;
+    vp9PowerEfficient: boolean | null;
+    av1PowerEfficient: boolean | null;
   };
   jsEngine: {
     /** other — рушій, що не є ні V8 (Chrome), ні SpiderMonkey (Firefox). */
@@ -117,13 +201,31 @@ export interface OsEnvProbeData {
       cbrt: number;
       log1p: number;
     };
+    mathTanh?: number;
+    cssTrigSin?: number | null;
+    cssTrigTan?: number | null;
     nullPropertyError: string | null;
     hasToSource: boolean;
+    errorStackTraceLimit?: number | null;
+    hasNavigatorTaintEnabled?: boolean;
   };
   hardware: {
     hardwareConcurrency: number | null;
     deviceMemory: number | null;
     maxTouchPoints: number;
+    hasGetBattery?: boolean;
+    jsHeapSizeLimit?: number | null;
+    storageQuotaBytes?: number | null;
+    storageUsageBytes?: number | null;
+  };
+  cpuBenchmark?: {
+    supported: boolean;
+    claimedCores: number;
+    workersSpawned: number;
+    singleMs: number | null;
+    parallelMs: number | null;
+    effectiveCores: number | null;
+    skippedReason?: string;
   };
   mediaDevices: {
     supported: boolean;
@@ -131,6 +233,8 @@ export interface OsEnvProbeData {
     videoInput: number;
     audioOutput: number;
     total: number;
+    duplicateGroupIdAcrossKinds?: boolean;
+    nonEmptyGroupIdCount?: number;
     error?: string;
   };
   cssMedia: {
@@ -141,6 +245,11 @@ export interface OsEnvProbeData {
     colorGamut: "rec2020" | "p3" | "srgb" | "none";
     prefersColorScheme: "dark" | "light" | "no-preference";
     forcedColors: "active" | "none";
+    dynamicRange?: "high" | "standard" | null;
+    videoDynamicRange?: "high" | "standard" | null;
+    update?: "fast" | "slow" | "none" | null;
+    scripting?: "enabled" | "initial-only" | "none" | null;
+    prefersContrast?: "more" | "less" | "custom" | "no-preference" | null;
   };
 }
 
@@ -181,6 +290,16 @@ export interface MediaCodecsProbeData {
   supportsVp8: boolean;
   rtcVideoCodecCount: number | null;
   rtcAudioCodecCount: number | null;
+  rtcVideoMimeTypes?: string[];
+  rtcH264Profiles?: string[];
+  rtcHasAv1?: boolean;
+  rtcHasHevc?: boolean;
+  webcodecs?: {
+    supported: boolean;
+    decodeHw: Record<string, boolean>;
+    decodeSw: Record<string, boolean>;
+    encodeHw: Record<string, boolean>;
+  };
 }
 
 export interface SvgMetricsProbeData {
@@ -235,7 +354,30 @@ export interface CanvasCrossApiProbeData {
   mainHash: string | null;
   workerHash: string | null;
   roundtripHash: string | null;
+  blobRoundtripHash?: string | null;
+  textMetrics?: {
+    hash: string | null;
+    repeatDiff: number;
+    width: number;
+    actualBoundingBoxAscent: number;
+    actualBoundingBoxDescent: number;
+  };
   workerError?: string;
+}
+
+export interface FormControlsProbeData {
+  supported: boolean;
+  hash: string | null;
+  controls: Record<string, { w: number; h: number; font: string }>;
+  zeroSizedControls: string[];
+}
+
+export interface EmojiProbeData {
+  supported: boolean;
+  hash: string | null;
+  widths: Record<string, number>;
+  zwjFlagRatio: number | null;
+  hasColorPixels: boolean | null;
 }
 
 export interface HardwareSubmission {
@@ -244,6 +386,8 @@ export interface HardwareSubmission {
   webgl: WebGlGpuProbeData;
   audio: AudioProbeData;
   fontsAndRects: FontsRectsProbeData;
+  formControls?: FormControlsProbeData;
+  emojiProbe?: EmojiProbeData;
   osEnv: OsEnvProbeData;
   platformEstimate: PlatformEstimateProbeData;
   mediaCodecs: MediaCodecsProbeData;

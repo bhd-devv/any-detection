@@ -26,11 +26,43 @@ export const VERSION_FEATURES: VersionFeature[] = [
   { id: "iterator_helpers", label: "Iterator.prototype.map", chrome: 122, firefox: 131 },
   { id: "css_light_dark", label: "CSS light-dark()", chrome: 123, firefox: 120 },
   { id: "intl_segmenter", label: "Intl.Segmenter", chrome: 87, firefox: 125 },
-  { id: "css_anchor", label: "CSS anchor-name", chrome: 125, firefox: null },
+  { id: "css_anchor", label: "CSS anchor-name", chrome: 125, firefox: 147 },
   { id: "promise_try", label: "Promise.try", chrome: 128, firefox: 134 },
   { id: "intl_durationformat", label: "Intl.DurationFormat", chrome: 129, firefox: 136 },
   { id: "float16array", label: "Float16Array", chrome: 135, firefox: 129 },
   { id: "regexp_escape", label: "RegExp.escape", chrome: 136, firefox: 134 },
+  { id: "atomics_pause", label: "Atomics.pause", chrome: 133, firefox: 137 },
+  { id: "error_iserror", label: "Error.isError", chrome: 134, firefox: 138 },
+  { id: "css_reading_flow", label: "CSS reading-flow", chrome: 137, firefox: null },
+  { id: "error_capture_stack", label: "Error.captureStackTrace", chrome: null, firefox: 138 },
+  { id: "temporal_api", label: "Temporal", chrome: 144, firefox: 139 },
+  { id: "cookie_store", label: "CookieStore", chrome: 87, firefox: 140 },
+  { id: "uint8array_base64", label: "Uint8Array.prototype.toBase64", chrome: 140, firefox: 133 },
+  { id: "css_caret_animation", label: "CSS caret-animation", chrome: 140, firefox: null },
+  { id: "idb_getallrecords", label: "IDBObjectStore.prototype.getAllRecords", chrome: 141, firefox: 153 },
+  { id: "url_pattern", label: "URLPattern", chrome: 95, firefox: 142 },
+  { id: "math_sumprecise", label: "Math.sumPrecise", chrome: 147, firefox: 137 },
+  { id: "elem_movebefore", label: "Element.prototype.moveBefore", chrome: 133, firefox: 144 },
+  { id: "map_getorinsert", label: "Map.prototype.getOrInsert", chrome: 145, firefox: 144 },
+  { id: "atomics_waitasync", label: "Atomics.waitAsync", chrome: 87, firefox: 145 },
+  { id: "origin_api", label: "Origin API", chrome: 145, firefox: null },
+  { id: "sanitizer_sethtml", label: "Sanitizer / setHTML", chrome: 146, firefox: null },
+  { id: "css_contrast_color", label: "CSS contrast-color()", chrome: 147, firefox: 146 },
+  { id: "css_revert_rule", label: "CSS revert-rule", chrome: 148, firefox: 150 },
+  { id: "css_flex_wrap_balance", label: "CSS flex-wrap: balance", chrome: 150, firefox: null },
+  { id: "ctx2d_lang", label: "CanvasRenderingContext2D.prototype.lang", chrome: 144, firefox: 151 },
+  { id: "css_field_sizing", label: "CSS field-sizing", chrome: 123, firefox: 152 },
+  { id: "iterator_zip", label: "Iterator.zip", chrome: 153, firefox: 148 },
+  { id: "iterator_includes", label: "Iterator.prototype.includes", chrome: 154, firefox: 154 },
+  { id: "css_text_decoration_inset", label: "CSS text-decoration-inset", chrome: 154, firefox: null },
+  { id: "css_margin_trim", label: "CSS margin-trim", chrome: 155, firefox: null },
+  { id: "css_progress", label: "CSS progress()", chrome: 138, firefox: 155 },
+  { id: "css_random", label: "CSS random()", chrome: 156, firefox: 161 },
+  { id: "loaf_style_duration", label: "LoAF styleDuration", chrome: 157, firefox: null },
+  { id: "css_playing", label: "CSS :playing", chrome: 158, firefox: 150 },
+  { id: "html_install_element", label: "HTMLInstallElement", chrome: 158, firefox: null },
+  { id: "speech_recognition", label: "SpeechRecognition", chrome: null, firefox: 160 },
+  { id: "webtransport_resp_headers", label: "WebTransport.responseHeaders", chrome: null, firefox: 160 },
 ];
 
 /** Виконується в браузері: id → чи є фіча. */
@@ -70,6 +102,53 @@ export function detectVersionFeatures(): Record<string, boolean> {
     intl_durationformat: has(() => typeof (Intl as unknown as Record<string, unknown>).DurationFormat === "function"),
     float16array: has(() => typeof g.Float16Array === "function"),
     regexp_escape: has(() => typeof (RegExp as unknown as Record<string, unknown>).escape === "function"),
+    atomics_pause: has(() => typeof (Atomics as unknown as Record<string, unknown>).pause === "function"),
+    error_iserror: has(() => typeof (Error as unknown as Record<string, unknown>).isError === "function"),
+    css_reading_flow: css("reading-flow", "flex-visual"),
+    error_capture_stack: has(() => typeof (Error as unknown as Record<string, unknown>).captureStackTrace === "function"),
+    temporal_api: has(() => typeof g.Temporal !== "undefined"),
+    cookie_store: has(() => typeof g.CookieStore !== "undefined"),
+    uint8array_base64: has(() => typeof (Uint8Array.prototype as unknown as Record<string, unknown>).toBase64 === "function"),
+    css_caret_animation: css("caret-animation", "manual"),
+    idb_getallrecords: has(() => {
+      const ctor = g.IDBObjectStore as { prototype?: Record<string, unknown> } | undefined;
+      return typeof ctor?.prototype?.getAllRecords === "function";
+    }),
+    url_pattern: has(() => typeof g.URLPattern === "function"),
+    math_sumprecise: has(() => typeof (Math as unknown as Record<string, unknown>).sumPrecise === "function"),
+    elem_movebefore: has(() => typeof Element !== "undefined" && typeof (Element.prototype as unknown as Record<string, unknown>).moveBefore === "function"),
+    map_getorinsert: has(() => typeof (Map.prototype as unknown as Record<string, unknown>).getOrInsert === "function"),
+    atomics_waitasync: has(() => typeof (Atomics as unknown as Record<string, unknown>).waitAsync === "function"),
+    origin_api: has(() => typeof g.Origin === "function"),
+    sanitizer_sethtml: has(() => typeof g.Sanitizer === "function" || (typeof Element !== "undefined" && typeof (Element.prototype as unknown as Record<string, unknown>).setHTML === "function")),
+    css_contrast_color: css("color", "contrast-color(white)"),
+    css_revert_rule: css("color", "revert-rule"),
+    css_flex_wrap_balance: css("flex-wrap", "balance"),
+    ctx2d_lang: has(() => typeof CanvasRenderingContext2D !== "undefined" && "lang" in CanvasRenderingContext2D.prototype),
+    css_field_sizing: css("field-sizing", "content"),
+    iterator_zip: has(() => {
+      const it = g.Iterator as Record<string, unknown> | undefined;
+      return typeof it?.zip === "function";
+    }),
+    iterator_includes: has(() => {
+      const it = g.Iterator as { prototype?: Record<string, unknown> } | undefined;
+      return typeof it?.prototype?.includes === "function";
+    }),
+    css_text_decoration_inset: css("text-decoration-inset", "1px"),
+    css_margin_trim: css("margin-trim", "block"),
+    css_progress: css("opacity", "progress(50%, 0%, 100%)"),
+    css_random: css("width", "random(1px, 10px)"),
+    loaf_style_duration: has(() => {
+      const ctor = g.PerformanceLongAnimationFrameTiming as { prototype?: Record<string, unknown> } | undefined;
+      return Boolean(ctor?.prototype && "styleDuration" in ctor.prototype);
+    }),
+    css_playing: has(() => typeof CSS !== "undefined" && CSS.supports("selector(:playing)")),
+    html_install_element: has(() => typeof g.HTMLInstallElement === "function"),
+    speech_recognition: has(() => typeof g.SpeechRecognition === "function"),
+    webtransport_resp_headers: has(() => {
+      const ctor = g.WebTransport as { prototype?: Record<string, unknown> } | undefined;
+      return Boolean(ctor?.prototype && "responseHeaders" in ctor.prototype);
+    }),
   };
 }
 
