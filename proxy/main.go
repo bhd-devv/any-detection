@@ -414,6 +414,14 @@ func fingerprintHandler(next http.Handler, navs *navCache, quicPort string) http
 func applyFingerprintHeaders(req *http.Request, sharedSecret string, navs *navCache, quics *quicCache) {
 	stripUntrustedHeaders(req.Header)
 	req.Header.Set("X-Forwarded-Proto", "https")
+	// Next.js будує абсолютні URL (редіректи middleware) з X-Forwarded-Host;
+	// без нього редірект вів би на внутрішню адресу upstream (localhost:3000).
+	// Значення беремо з Host самого з'єднання, клієнтський заголовок не довіряємо.
+	if req.Host != "" {
+		req.Header.Set("X-Forwarded-Host", req.Host)
+	} else {
+		req.Header.Del("X-Forwarded-Host")
+	}
 
 	fp, ok := req.Context().Value(connCtxKey{}).(*ConnFingerprint)
 	if !ok || fp == nil {

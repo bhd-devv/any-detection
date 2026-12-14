@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -622,5 +623,18 @@ func TestParseQuicInitialPacketV1AndRawExts(t *testing.T) {
 	lit2, huf2 := inspectHpackHuffman(blockPlain)
 	if lit2 != 2 || huf2 != 0 {
 		t.Fatalf("inspectHpackHuffman plain failed: lit=%d huf=%d", lit2, huf2)
+	}
+}
+
+func TestApplyFingerprintHeadersForwardedHost(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "https://inspector.test:8443/", nil)
+	req.Host = "inspector.test:8443"
+	req.Header.Set("X-Forwarded-Host", "evil.example")
+	applyFingerprintHeaders(req, "", newNavCache(), newQuicCache())
+	if got := req.Header.Get("X-Forwarded-Host"); got != "inspector.test:8443" {
+		t.Fatalf("X-Forwarded-Host = %q, want Host of the connection", got)
+	}
+	if got := req.Header.Get("X-Forwarded-Proto"); got != "https" {
+		t.Fatalf("X-Forwarded-Proto = %q", got)
 	}
 }

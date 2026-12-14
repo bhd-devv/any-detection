@@ -18,6 +18,28 @@ function isPublicPath(pathname: string): boolean {
   return pathname.startsWith("/_next/") || pathname === "/favicon.ico";
 }
 
+const HOST_RE = /^[a-z0-9.-]+(?::\d{1,5})?$|^\[[0-9a-f:.]+\](?::\d{1,5})?$/i;
+
+/**
+ * Редірект на адресу, яку відкрив браузер. У standalone-режимі за Go-проксі
+ * request.nextUrl містить внутрішню адресу сервера (localhost:3000), тож
+ * хост і протокол беремо з X-Forwarded-Host / Host та X-Forwarded-Proto
+ * (Go-проксі виставляє їх сам, клієнтські значення не пропускає).
+ */
+function redirectTo(request: NextRequest, path: string): NextResponse {
+  const fwdHost = request.headers.get("x-forwarded-host")?.split(",")[0]?.trim();
+  const host = fwdHost || request.headers.get("host")?.trim() || "";
+  const fwdProto = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
+  const proto =
+    fwdProto === "https" || fwdProto === "http"
+      ? fwdProto
+      : request.nextUrl.protocol.replace(":", "");
+  const target = HOST_RE.test(host)
+    ? new URL(path, `${proto}://${host}`)
+    : new URL(path, request.nextUrl.origin);
+  return NextResponse.redirect(target);
+}
+
 export async function middleware(request: NextRequest) {
   const { pathname, search } = request.nextUrl;
 
@@ -30,10 +52,7 @@ export async function middleware(request: NextRequest) {
 
   if (pathname === "/login") {
     if (session) {
-      const homeUrl = request.nextUrl.clone();
-      homeUrl.pathname = "/";
-      homeUrl.search = "";
-      return NextResponse.redirect(homeUrl);
+      return redirectTo(request, "/");
     }
     return NextResponse.next();
   }
@@ -50,15 +69,13 @@ export async function middleware(request: NextRequest) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  const loginUrl = request.nextUrl.clone();
-  loginUrl.pathname = "/login";
   const nextTarget = `${pathname}${search}`;
-  loginUrl.search =
+  return redirectTo(
+    request,
     nextTarget && nextTarget !== "/"
-      ? `?next=${encodeURIComponent(nextTarget)}`
-      : "";
-
-  return NextResponse.redirect(loginUrl);
+      ? `/login?next=${encodeURIComponent(nextTarget)}`
+      : "/login",
+  );
 }
 
 export const config = {
