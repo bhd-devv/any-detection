@@ -35,6 +35,8 @@
 | `IPQS_API_KEY` | Ні | — | Опціональний ключ для IPQualityScore (`fraud_score`, proxy/VPN/Tor) |
 | `IP_API_COM_ENABLED` | Ні | `false` | Вмикає `ip-api.com` (безкоштовний тариф лише по HTTP — IP користувача йде відкритим каналом) |
 | `PROXY_SHARED_SECRET` | Так (з Go-проксі) | — | Спільний секрет (`X-Proxy-Secret`) між Go reverse-proxy та Next.js. Без нього заголовки `X-TLS-*`/`X-TCP-*`/`X-Real-IP` ігноруються — інакше будь-хто міг би їх підробити |
+| `PROXY_PUBLIC_PORT` | Ні | `8443` (у compose) | Публічний порт Go-проксі. Запит, що прийшов повз проксі (через Traefik), перенаправляється на `https://домен:PORT` |
+| `TLS_ACME_DOMAIN` | Ні | — | Домен, сертифікат якого Go-проксі бере з `acme.json` Traefik; порожньо — за SNI будь-який з файлу |
 | `BUILD_VERSION` | Ні | версія пакета | Позначка збірки у звіті та експорті |
 | `MAXMIND_CITY_DB_PATH` | Ні | — | Шлях до локальної бази `GeoLite2-City.mmdb` |
 | `MAXMIND_ASN_DB_PATH` | Ні | — | Шлях до локальної бази `GeoLite2-ASN.mmdb` |
@@ -68,16 +70,18 @@ npm run build
 
 ## Деплой у Coolify
 
-1. Створіть новий ресурс **Application** з цього Git-репозиторію.
-2. **Build Pack**: оберіть **Dockerfile** (використовується кореневий `Dockerfile`).
-3. **Ports Exposes**: `3000`.
-4. **Domain**: додайте ваш домен у налаштуваннях Coolify (HTTPS термінується через Traefik/Caddy, `AUTH_COOKIE_SECURE=auto` автоматично розпізнає `x-forwarded-proto: https`).
-5. **Healthcheck**:
-   - Path: `/api/health`
-   - Port: `3000`
-   - Expected HTTP Status: `200`
-6. **Environment Variables**: задайте `AUTH_EMAIL`, `AUTH_PASSWORD`, `AUTH_SECRET`, `SUB2API_BASE_URL`, `SUB2API_API_KEY`, `SUB2API_MODEL=astra 6.3` (позначте як runtime variables).
-7. Запустіть деплой та після старту відкрийте дашборд і натисніть **«Перевірити AI (sub2api)»**.
+Розгортається як **Docker Compose** (`docker-compose.inspector.yml`): Go-проксі сам приймає TLS на порту `8443`, інакше відбиток TLS/HTTP2/TCP був би відбитком Traefik, а не браузера. Сертифікат окремо отримувати не треба — проксі бере той, що Traefik отримав для домену.
+
+1. **DNS**: A-запис домену на IP сервера. У Cloudflare — лише «DNS only» (сіра хмарка), інакше TLS прийме Cloudflare.
+2. **Фаєрвол**: відкрийте вхідний TCP `8443` (порти 80/443 уже використовує Coolify).
+3. **Ресурс**: New Resource → Application → цей Git-репозиторій → Build Pack **Docker Compose**, файл `/docker-compose.inspector.yml`.
+4. **Домен**: вкажіть домен лише для сервісу **app** (`https://inspector.example.com:3000` — порт контейнера після двокрапки). Для `proxy` домен не вказуйте. Traefik отримає й поновлюватиме сертифікат Let's Encrypt сам.
+5. **Змінні**: `AUTH_EMAIL`, `AUTH_PASSWORD`, `AUTH_SECRET` і `PROXY_SHARED_SECRET` (`openssl rand -hex 32`, різні значення); за потреби `SUB2API_*`, `TLS_ACME_DOMAIN=inspector.example.com` (рекомендовано, якщо на сервері кілька сайтів).
+6. **Deploy.** Відкривайте `https://inspector.example.com:8443`. Запит на `https://inspector.example.com` (через Traefik) автоматично перенаправляється на `:8443`.
+
+Як це працює: проксі монтує `/data/coolify/proxy` (каталог Traefik у Coolify) лише для читання, копіює `acme.json` у файл, доступний непривілейованому користувачу, і перечитує його щохвилини. Поки Traefik ще не видав сертифікат (перші хвилини після деплою), проксі віддає самопідписаний. У логах сервісу `proxy` має з'явитися `acme: loaded N certificate(s)` і `TCP SYN / JA4T passive capture active`.
+
+Потрібен проксі **Traefik** у Coolify (типовий); з Caddy файлу `acme.json` немає — тоді задайте `TLS_CERT_FILE`/`TLS_KEY_FILE` (файли в `./certs`) або працюйте із самопідписаним сертифікатом. Поза Coolify (локально на macOS) задайте `COOLIFY_PROXY_DIR=./certs`, інакше Docker не змонтує `/data/coolify/proxy`.
 
 ## Підтримувані браузери
 

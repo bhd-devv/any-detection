@@ -1,5 +1,6 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { SESSION_COOKIE_NAME, verifySessionToken } from "@/lib/auth";
+import { directAccessRedirectUrl } from "@/lib/directAccess";
 
 const PUBLIC_PATHS = new Set([
   "/login",
@@ -45,6 +46,18 @@ export async function middleware(request: NextRequest) {
 
   if (pathname.startsWith("/_next/") || pathname === "/favicon.ico") {
     return NextResponse.next();
+  }
+
+  const direct = directAccessRedirectUrl({
+    pathname,
+    search,
+    host: request.headers.get("x-forwarded-host") ?? request.headers.get("host"),
+    proxySecretHeader: request.headers.get("x-proxy-secret"),
+    proxySecret: process.env.PROXY_SHARED_SECRET ?? "",
+    publicPort: process.env.PROXY_PUBLIC_PORT ?? "",
+  });
+  if (direct) {
+    return NextResponse.redirect(direct);
   }
 
   const token = request.cookies.get(SESSION_COOKIE_NAME)?.value;

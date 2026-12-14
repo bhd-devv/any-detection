@@ -423,12 +423,15 @@ func applyFingerprintHeaders(req *http.Request, sharedSecret string, navs *navCa
 		req.Header.Del("X-Forwarded-Host")
 	}
 
+	// Секрет додаємо до кожного запиту, навіть без відбитка з'єднання:
+	// за ним застосунок відрізняє трафік через Go-проксі від прямого (Traefik).
+	if sharedSecret != "" {
+		req.Header.Set("X-Proxy-Secret", sharedSecret)
+	}
+
 	fp, ok := req.Context().Value(connCtxKey{}).(*ConnFingerprint)
 	if !ok || fp == nil {
 		return
-	}
-	if sharedSecret != "" {
-		req.Header.Set("X-Proxy-Secret", sharedSecret)
 	}
 	if fp.TLS != nil {
 		if fp.TLS.JA4 != "" {
@@ -716,26 +719,46 @@ func main() {
 		log.Fatalf("invalid UPSTREAM_URL: %v", err)
 	}
 
-	var cert tls.Certificate
-	if certFile != "" && keyFile != "" {
-		cert, err = tls.LoadX509KeyPair(certFile, keyFile)
+	acmePath := strings.TrimSpace(os.Getenv("TLS_ACME_JSON"))
+	acmeDomain := strings.TrimSpace(os.Getenv("TLS_ACME_DOMAIN"))
+
+	tlsCfg := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"h2", "http/1.1"},
+	}
+	stopAcme := make(chan struct{})
+	defer close(stopAcme)
+
+	switch {
+	case certFile != "" && keyFile != "":
+		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 		if err != nil {
 			log.Fatalf("failed loading TLS cert/key: %v", err)
 		}
-	} else if selfSigned {
-		cert, err = generateSelfSignedCert()
+		tlsCfg.Certificates = []tls.Certificate{cert}
+	case acmePath != "":
+		// Сертифікат Traefik/Coolify з acme.json; поки його немає — самопідписаний.
+		fallback, err := generateSelfSignedCert()
+		if err != nil {
+			log.Fatalf("failed generating fallback self-signed cert: %v", err)
+		}
+		store := newAcmeCertStore(acmePath, acmeDomain, &fallback)
+		if n, err := store.reload(); err != nil {
+			log.Printf("WARN: acme: %s not readable yet (%v); serving self-signed until Traefik issues a certificate", acmePath, err)
+		} else {
+			log.Printf("acme: loaded %d certificate(s) from %s", n, acmePath)
+		}
+		go store.watch(time.Minute, stopAcme)
+		tlsCfg.GetCertificate = store.GetCertificate
+	case selfSigned:
+		cert, err := generateSelfSignedCert()
 		if err != nil {
 			log.Fatalf("failed generating self-signed cert: %v", err)
 		}
+		tlsCfg.Certificates = []tls.Certificate{cert}
 		log.Println("WARN: running with auto-generated self-signed TLS certificate")
-	} else {
-		log.Fatal("TLS_CERT_FILE + TLS_KEY_FILE or TLS_SELF_SIGNED=true is required")
-	}
-
-	tlsCfg := &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
-		NextProtos:   []string{"h2", "http/1.1"},
+	default:
+		log.Fatal("TLS_CERT_FILE + TLS_KEY_FILE, TLS_ACME_JSON or TLS_SELF_SIGNED=true is required")
 	}
 
 	cache := newSynCache()

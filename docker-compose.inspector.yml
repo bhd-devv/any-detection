@@ -25,6 +25,9 @@ services:
       - DNS_PROBE_DOMAIN=${DNS_PROBE_DOMAIN:-}
       - DNS_PROBE_RESULT_URL=${DNS_PROBE_RESULT_URL:-}
       - BUILD_VERSION=${BUILD_VERSION:-}
+      # Публічний порт Go-проксі: запит, що прийшов повз нього (через Traefik
+      # на https://домен), перенаправляється на https://домен:PORT. Порожньо — вимкнено.
+      - PROXY_PUBLIC_PORT=${PROXY_PUBLIC_PORT:-8443}
     volumes:
       - ./data:/app/data:ro
     # Next.js доступний лише всередині мережі compose: увесь зовнішній трафік іде через
@@ -46,6 +49,12 @@ services:
       - TLS_CERT_FILE=${TLS_CERT_FILE:-}
       - TLS_KEY_FILE=${TLS_KEY_FILE:-}
       - TLS_SELF_SIGNED=${TLS_SELF_SIGNED:-true}
+      # Сертифікат, який Traefik у Coolify отримав для домену сервісу app.
+      # Поки його немає (або TLS_CERT_FILE задано) — самопідписаний / з файлу.
+      - TLS_ACME_SOURCE=${TLS_ACME_SOURCE:-/coolify-proxy/acme.json}
+      # Необов'язково: віддавати лише сертифікат цього домену (рекомендовано,
+      # якщо на сервері кілька сайтів Coolify).
+      - TLS_ACME_DOMAIN=${TLS_ACME_DOMAIN:-}
       - P0F_SOCKET_PATH=/var/run/p0f/p0f.sock
       - TCP_SYN_CAPTURE=${TCP_SYN_CAPTURE:-auto}
       # Пакет клієнта проходить docker-bridge (маршрутизація хоста), і ядро зменшує
@@ -60,6 +69,9 @@ services:
     volumes:
       - p0f_run:/var/run/p0f
       - ./certs:/certs:ro
+      # Каталог проксі Coolify з acme.json Traefik (лише читання). Поза Coolify
+      # (напр. локально на macOS) задайте COOLIFY_PROXY_DIR=./certs.
+      - ${COOLIFY_PROXY_DIR:-/data/coolify/proxy}:/coolify-proxy:ro
     ports:
       - "8443:8443"
 
