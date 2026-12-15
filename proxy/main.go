@@ -496,6 +496,10 @@ func applyFingerprintHeaders(req *http.Request, sharedSecret string, navs *navCa
 		}
 		req.Header.Set("X-TLS-ECH", strconv.FormatBool(fp.TLS.HasECH))
 		req.Header.Set("X-TLS-PQ", strconv.FormatBool(fp.TLS.HasPQKeyExchange))
+		req.Header.Set("X-TLS-LEGACY-KYBER", strconv.FormatBool(fp.TLS.HasLegacyKyber))
+		if fp.TLS.FirstCipherHex != "" {
+			req.Header.Set("X-TLS-FIRST-CIPHER", fp.TLS.FirstCipherHex)
+		}
 		if fp.TLS.KeyShareGroupsHex != "" {
 			req.Header.Set("X-TLS-KEY-SHARE-GROUPS", fp.TLS.KeyShareGroupsHex)
 			req.Header.Set("X-TLS-KEY-SHARE-LEN", strconv.Itoa(fp.TLS.KeyShareTotalLen))
@@ -519,6 +523,9 @@ func applyFingerprintHeaders(req *http.Request, sharedSecret string, navs *navCa
 	}
 	if fp.NegotiatedALPN != "" {
 		req.Header.Set("X-TLS-NEGOTIATED-ALPN", fp.NegotiatedALPN)
+	}
+	if p := req.Header.Get("Priority"); p != "" {
+		req.Header.Set("X-HTTP-PRIORITY", p)
 	}
 	if fp.H2Snooper != nil {
 		if h2 := fp.H2Snooper.Fingerprint(); h2 != nil {

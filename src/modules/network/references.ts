@@ -70,6 +70,27 @@ export function classifyH2Settings(
       }
     }
   }
+  // Structural fallback: ignore extra future SETTINGS (e.g. 9:1 no-RFC7540-priorities)
+  // while matching each engine's core flow-control / header-table parameters.
+  const map = new Map<string, string>();
+  for (const pair of normalized.split(";")) {
+    const [k, v] = pair.split(":");
+    if (k && v) map.set(k, v);
+  }
+  if (
+    map.get("4") === "6291456" &&
+    map.get("6") === "262144" &&
+    (windowUpdate === null || windowUpdate === "15663105")
+  ) {
+    return "chrome";
+  }
+  if (
+    map.get("4") === "131072" &&
+    map.get("5") === "16384" &&
+    (windowUpdate === null || windowUpdate === "12517377")
+  ) {
+    return "firefox";
+  }
   return null;
 }
 

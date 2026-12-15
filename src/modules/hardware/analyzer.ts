@@ -1,3 +1,4 @@
+import { evaluateWebGlRendererConfidence } from "@/modules/hardware/trash";
 import type { HardwareSubmission } from "@/modules/hardware/types";
 import type {
   CheckSeverity,
@@ -47,19 +48,45 @@ const WINDOWS_EXCLUSIVE_FONTS = new Set([
   "MS Gothic",
   "Yu Gothic",
   "Consolas",
+  "Cambria Math",
+  "Nirmala UI",
+  "Leelawadee UI",
+  "HoloLens MDL2 Assets",
+  "Segoe MDL2 Assets",
+  "Segoe Fluent Icons",
+  "Gadugi",
+  "Aldhabi",
+  "Myanmar Text",
+  "Javanese Text",
+  "Segoe UI Emoji",
 ]);
 const MACOS_EXCLUSIVE_FONTS = new Set([
   "Menlo",
   "Monaco",
   "Geneva",
   "Lucida Grande",
-  "Apple Color Emoji",
+  "Optima",
+  "Luminari",
+  "PingFang HK Light",
+  "InaiMathi Bold",
+  "Galvji",
+  "MuktaMahee Regular",
+  "Apple SD Gothic Neo ExtraBold",
+  "SignPainter-HouseScript Semibold",
+  "Kohinoor Devanagari Medium",
+  "STIX Two Math Regular",
 ]);
 const LINUX_EXCLUSIVE_FONTS = new Set([
   "Ubuntu",
   "Cantarell",
   "Liberation Sans",
+  "Chilanka",
+  "Jomolhari",
 ]);
+
+function normalizeCssRgb(raw: string | undefined): string {
+  return (raw ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+}
 
 function makeCheck(
   id: string,
@@ -111,6 +138,8 @@ export function analyzeHardwareSignals(input: {
   navigatorLanguages?: string[];
   userAgent?: string;
   claimedPlatformVersion?: string | null;
+  claimedArch?: string | null;
+  navigatorPlatform?: string | null;
   previousFingerprints?: PreviousFingerprintSnapshot | null;
 }): NetworkCheck[] {
   const checks: NetworkCheck[] = [];
@@ -121,6 +150,8 @@ export function analyzeHardwareSignals(input: {
     navigatorLanguages,
     userAgent,
     claimedPlatformVersion,
+    claimedArch,
+    navigatorPlatform,
     previousFingerprints,
   } = input;
   const {
@@ -165,6 +196,14 @@ export function analyzeHardwareSignals(input: {
       : []),
     ...(canvas.colorSpace
       ? [{ label: "Canvas colorSpace (display-p3)", value: canvas.colorSpace }]
+      : []),
+    ...(canvas.aaBlackRgbNoisePixels !== undefined || canvas.robustQ16Hash
+      ? [
+          {
+            label: "AA Mono (blackRGB / grayChroma) • Q16",
+            value: `${canvas.aaBlackRgbNoisePixels ?? "—"} / ${canvas.aaGrayChromaNoisePixels ?? "—"} (maxΔ=${canvas.aaGrayMaxChromaDelta ?? 0}) • ${canvas.robustQ16Hash ?? "—"}`,
+          },
+        ]
       : []),
   ];
 
@@ -233,6 +272,25 @@ export function analyzeHardwareSignals(input: {
     );
   }
 
+  if (
+    canvas.supported &&
+    ((canvas.aaBlackRgbNoisePixels ?? 0) > 0 || (canvas.aaGrayChromaNoisePixels ?? 0) > 0)
+  ) {
+    const isFppMonochrome =
+      claimedBrowser === "firefox" &&
+      (resistance.privacyBrowser === "Firefox RFP" || canvas.solidColorNoisePixels > 0);
+    checks.push(
+      makeCheck(
+        "canvas_monochrome_chroma_noise",
+        "canvas_fp",
+        isFppMonochrome ? "inaccuracy" : "problem",
+        "Виявлено детермінований шум на монохромному векторному Canvas",
+        `Антиаліасинг чистої геометрії (#000000 або сірий R=G=B градієнт) містить сторонні кольорові канали (blackRGB=${canvas.aaBlackRgbNoisePixels ?? 0} px, grayChroma=${canvas.aaGrayChromaNoisePixels ?? 0} px, maxΔ=${canvas.aaGrayMaxChromaDelta ?? 0}). Нативні рушії (Skia/CoreGraphics/Cairo) не генерують хроматичних відхилень на монохромі — прямий підпис детермінованого LSB-шуму (--fingerprint-noise / aliasmode:canvasSeed).`,
+        canvasDetails,
+      ),
+    );
+  }
+
   // 1a. Canvas colorSpace: Chromium виконує запит { colorSpace: "display-p3" },
   // Firefox (без підтримки широкої гами у 2D) повертає "srgb".
   if (canvas.supported && canvas.colorSpace) {
@@ -269,6 +327,17 @@ export function analyzeHardwareSignals(input: {
       ...(canvasCrossApi.blobRoundtripHash !== undefined
         ? [{ label: "toBlob → Image", value: canvasCrossApi.blobRoundtripHash ?? "—" }]
         : []),
+      ...(canvasCrossApi.iframeHash !== undefined
+        ? [{ label: "Iframe Canvas (main)", value: canvasCrossApi.iframeHash ?? "—" }]
+        : []),
+      ...(canvasCrossApi.workerBlobRoundtripHash !== undefined
+        ? [
+            {
+              label: "Worker convertToBlob → Image",
+              value: canvasCrossApi.workerBlobRoundtripHash ?? "—",
+            },
+          ]
+        : []),
       ...(canvasCrossApi.textMetrics
         ? [
             {
@@ -280,6 +349,10 @@ export function analyzeHardwareSignals(input: {
     ];
     const workerDiff =
       canvasCrossApi.workerHash !== null && canvasCrossApi.workerHash !== canvasCrossApi.mainHash;
+    const iframeDiff =
+      canvasCrossApi.iframeHash !== undefined &&
+      canvasCrossApi.iframeHash !== null &&
+      canvasCrossApi.iframeHash !== canvasCrossApi.mainHash;
     const roundtripDiff =
       canvasCrossApi.roundtripHash !== null &&
       canvasCrossApi.roundtripHash !== canvasCrossApi.mainHash;
@@ -287,19 +360,32 @@ export function analyzeHardwareSignals(input: {
       canvasCrossApi.blobRoundtripHash !== undefined &&
       canvasCrossApi.blobRoundtripHash !== null &&
       canvasCrossApi.blobRoundtripHash !== canvasCrossApi.mainHash;
+    const workerBlobRoundtripDiff =
+      canvasCrossApi.workerBlobRoundtripHash !== undefined &&
+      canvasCrossApi.workerBlobRoundtripHash !== null &&
+      canvasCrossApi.workerBlobRoundtripHash !== canvasCrossApi.mainHash;
     const textRepeatNoisy = (canvasCrossApi.textMetrics?.repeatDiff ?? 0) > 1e-4;
     const firefoxNoise = claimedBrowser === "firefox" && canvas.solidColorNoisePixels > 0;
 
-    if (workerDiff || roundtripDiff || blobRoundtripDiff) {
+    if (
+      workerDiff ||
+      iframeDiff ||
+      roundtripDiff ||
+      blobRoundtripDiff ||
+      workerBlobRoundtripDiff
+    ) {
       const paths = [
         workerDiff ? "OffscreenCanvas у Worker" : null,
+        iframeDiff ? "iframe Canvas" : null,
         roundtripDiff ? "toDataURL → Image" : null,
         blobRoundtripDiff ? "toBlob → Image" : null,
+        workerBlobRoundtripDiff ? "Worker convertToBlob → Image" : null,
       ]
         .filter(Boolean)
         .join(" і ");
       const isHardChromeTamper =
-        claimedBrowser === "chrome" && (roundtripDiff || blobRoundtripDiff);
+        claimedBrowser === "chrome" &&
+        (iframeDiff || roundtripDiff || blobRoundtripDiff || workerBlobRoundtripDiff);
       checks.push(
         makeCheck(
           "canvas_cross_api_mismatch",
@@ -312,8 +398,10 @@ export function analyzeHardwareSignals(input: {
       );
     } else if (
       canvasCrossApi.workerHash === null &&
+      (canvasCrossApi.iframeHash ?? null) === null &&
       canvasCrossApi.roundtripHash === null &&
-      (canvasCrossApi.blobRoundtripHash ?? null) === null
+      (canvasCrossApi.blobRoundtripHash ?? null) === null &&
+      (canvasCrossApi.workerBlobRoundtripHash ?? null) === null
     ) {
       checks.push(
         makeCheck(
@@ -332,7 +420,7 @@ export function analyzeHardwareSignals(input: {
           "canvas_fp",
           "ok",
           "Різні API читання Canvas дають ті самі пікселі",
-          `getImageData, ${canvasCrossApi.workerHash ? "OffscreenCanvas у Worker, " : ""}${canvasCrossApi.roundtripHash ? "toDataURL → Image" : ""}${canvasCrossApi.blobRoundtripHash ? " і toBlob → Image" : ""} збігаються (${canvasCrossApi.mainHash}).`,
+          `getImageData, ${canvasCrossApi.workerHash ? "OffscreenCanvas у Worker, " : ""}${canvasCrossApi.iframeHash ? "iframe, " : ""}${canvasCrossApi.roundtripHash ? "toDataURL → Image" : ""}${canvasCrossApi.blobRoundtripHash ? " і toBlob → Image" : ""}${canvasCrossApi.workerBlobRoundtripHash ? " і Worker convertToBlob" : ""} збігаються (${canvasCrossApi.mainHash}).`,
           crossDetails,
         ),
       );
@@ -425,7 +513,7 @@ export function analyzeHardwareSignals(input: {
       ? [
           {
             label: "WebGL readPixels (Main / Worker)",
-            value: `${webgl.readPixelsProbe.hash1 ?? "—"} / ${webgl.readPixelsProbe.workerHash ?? "—"} (stable=${webgl.readPixelsProbe.stable})`,
+            value: `${webgl.readPixelsProbe.hash1 ?? "—"} / ${webgl.readPixelsProbe.workerHash ?? "—"} (stable=${webgl.readPixelsProbe.stable}${webgl.readPixelsProbe.monoChromaNoisePixels !== undefined ? `, monoChroma=${webgl.readPixelsProbe.monoChromaNoisePixels}` : ""})`,
           },
         ]
       : []),
@@ -718,6 +806,25 @@ export function analyzeHardwareSignals(input: {
     }
 
     if (
+      webgl.readPixelsProbe?.supported &&
+      (webgl.readPixelsProbe.monoChromaNoisePixels ?? 0) > 0
+    ) {
+      const isFppGl =
+        claimedBrowser === "firefox" &&
+        (resistance.privacyBrowser === "Firefox RFP" || canvas.solidColorNoisePixels > 0);
+      checks.push(
+        makeCheck(
+          "webgl_monochrome_chroma_noise",
+          "webgl_webgpu",
+          isFppGl ? "inaccuracy" : "problem",
+          "Виявлено шум у каналах WebGL readPixels() на монохромному шейдері",
+          `Шейдер чисто сірого градієнта vec4(g, g, g, 1.0) повернув ${webgl.readPixelsProbe.monoChromaNoisePixels} пікселів із розходженням RGB-каналів (maxΔ=${webgl.readPixelsProbe.monoMaxChromaDelta ?? 0}). Ознака сталого per-channel шуму readPixels(), навіть коли hash1 === hash2.`,
+          webglDetails,
+        ),
+      );
+    }
+
+    if (
       claimedBrowser === "chrome" &&
       !webgl.unmaskedVendor &&
       !webgl.unmaskedRenderer
@@ -925,6 +1032,58 @@ export function analyzeHardwareSignals(input: {
         ),
       );
     }
+
+    if (
+      claimedBrowser === "firefox" &&
+      (claimedOs === "windows" || claimedOs === "macos") &&
+      !isSoftwareGpu &&
+      Boolean(webgl.unmaskedRenderer) &&
+      webgl.webgpu.supported === true &&
+      webgl.webgpu.adapterAvailable === false
+    ) {
+      checks.push(
+        makeCheck(
+          "webgpu_adapter_blacklisted",
+          "webgl_webgpu",
+          "inaccuracy",
+          "navigator.gpu доступний у Firefox, але адаптер WebGPU заблоковано",
+          `Браузер відкриває navigator.gpu (dom.webgpu.enabled), однак requestAdapter() повертає null попри апаратний WebGL ("${webgl.unmaskedRenderer}"). Типова ознака примусового блокування WebGPU (gfx.blacklist.webgpu) у крос-ОС збірках.`,
+          webglDetails,
+        ),
+      );
+    }
+
+    if (webgl.unmaskedRenderer && webgl.unmaskedRenderer.trim().length > 0) {
+      const glConf = evaluateWebGlRendererConfidence(webgl.unmaskedRenderer);
+      if (glConf.grade !== "A") {
+        const isHardTrash =
+          glConf.warnings.includes("broken_angle") ||
+          glConf.warnings.includes("no_known_parts");
+        const reasons: string[] = [];
+        if (glConf.warnings.includes("broken_angle")) reasons.push("зламана структура ANGLE(...)");
+        if (glConf.warnings.includes("no_known_parts")) reasons.push("невідомий виробник/драйвер GPU");
+        if (glConf.warnings.includes("extra_spaces")) reasons.push("зайві пробіли у рядку");
+        if (glConf.gibbers.length > 0) {
+          reasons.push(`підозрілі символи: ${glConf.gibbers.slice(0, 4).join(", ")}`);
+        }
+        checks.push(
+          makeCheck(
+            "webgl_renderer_trash",
+            "webgl_webgpu",
+            isHardTrash ? "problem" : "inaccuracy",
+            isHardTrash
+              ? "Синтетичний або пошкоджений рядок WebGL Renderer"
+              : "Підозріле форматування або шум у рядку WebGL Renderer",
+            `Рядок "${webgl.unmaskedRenderer}" отримав оцінку достовірності ${glConf.grade} (${reasons.join("; ")}). Ознака ручного або пошкодженого спуфінгу GPU.`,
+            [
+              ...webglDetails,
+              { label: "WebGL Confidence / Grade", value: `${glConf.confidence} (${glConf.grade})` },
+              { label: "Відомі токени", value: glConf.knownParts.join(", ") || "немає" },
+            ],
+          ),
+        );
+      }
+    }
     void gpuLower;
   }
 
@@ -949,7 +1108,32 @@ export function analyzeHardwareSignals(input: {
       label: "copyFromChannel / Analyser / Iframe",
       value: `${audio.copyFromChannelDiffCount} diff / silent=${audio.analyserSilentUniqueCount ?? "—"} / iframe=${audio.iframeHash ?? "—"}`,
     },
+    ...(audio.compressorReduction1 != null
+      ? [
+          {
+            label: "DynamicsCompressor.reduction (#1 / #2 / iframe)",
+            value: `${audio.compressorReduction1} / ${audio.compressorReduction2 ?? "—"} / ${audio.iframeCompressorReduction ?? "—"}`,
+          },
+        ]
+      : []),
+    ...(audio.silenceMaxAbs != null || audio.constantSignalMaxDev != null
+      ? [
+          {
+            label: "Silence / Constant(0.5) Δ",
+            value: `${audio.silenceMaxAbs ?? "—"} / ${audio.constantSignalMaxDev ?? "—"}`,
+          },
+        ]
+      : []),
   ];
+
+  const compRedDiff =
+    audio.compressorReduction1 != null &&
+    audio.compressorReduction2 != null &&
+    Math.abs(audio.compressorReduction1 - audio.compressorReduction2) > 1e-4;
+  const iframeCompDiff =
+    audio.iframeCompressorReduction != null &&
+    audio.compressorReduction1 != null &&
+    Math.abs(audio.iframeCompressorReduction - audio.compressorReduction1) > 1e-4;
 
   if (!audio.supported) {
     checks.push(
@@ -962,14 +1146,14 @@ export function analyzeHardwareSignals(input: {
         audioDetails,
       ),
     );
-  } else if (audio.hash1 !== audio.hash2 || audio.diffSamplesCount > 0) {
+  } else if (audio.hash1 !== audio.hash2 || audio.diffSamplesCount > 0 || compRedDiff) {
     checks.push(
       makeCheck(
         "audio_dynamic_noise",
         "audio_fp",
         "problem",
         "Виявлено динамічний шум в OfflineAudioContext",
-        `Два ідентичні рендери аудіографа дали різні семпли (${audio.diffSamplesCount}, max Δ=${audio.maxSampleDiff}). Ознака рандомізації аудіо-фінгерпринту.`,
+        `Два ідентичні рендери аудіографа дали різні результати (семпли: ${audio.diffSamplesCount}, max Δ=${audio.maxSampleDiff}${compRedDiff ? ", різна редукція DynamicsCompressor" : ""}). Ознака рандомізації аудіо-фінгерпринту.`,
         audioDetails,
       ),
     );
@@ -1026,14 +1210,34 @@ export function analyzeHardwareSignals(input: {
     );
   }
 
-  if (audio.supported && audio.iframeMismatch) {
+  if (audio.supported && (audio.iframeMismatch || iframeCompDiff)) {
     checks.push(
       makeCheck(
         "audio_iframe_mismatch",
         "audio_fp",
         "problem",
         "Розбіжність OfflineAudioContext між Main та Iframe",
-        `Аудіобуфер основного вікна (${audio.hash1}) відрізняється від чистого iframe (${audio.iframeHash}). Ознака перехоплення AudioBuffer лише в window.`,
+        `Аудіограф основного вікна (${audio.hash1}, red=${audio.compressorReduction1 ?? "—"}) відрізняється від чистого iframe (${audio.iframeHash ?? "—"}, red=${audio.iframeCompressorReduction ?? "—"}). Ознака перехоплення AudioBuffer/DynamicsCompressor лише в window.`,
+        audioDetails,
+      ),
+    );
+  }
+
+  if (
+    audio.supported &&
+    ((audio.silenceMaxAbs != null && audio.silenceMaxAbs > 1e-6) ||
+      (audio.constantSignalMaxDev != null && audio.constantSignalMaxDev > 1e-6))
+  ) {
+    const isFirefoxRfpAudio =
+      claimedBrowser === "firefox" &&
+      (resistance.privacyBrowser === "Firefox RFP" || canvas.solidColorNoisePixels > 0);
+    checks.push(
+      makeCheck(
+        "audio_constant_signal_noise",
+        "audio_fp",
+        isFirefoxRfpAudio ? "inaccuracy" : "problem",
+        "Виявлено шум на еталонному аудіосигналі (тиша / константа 0.5)",
+        `OfflineAudioContext спотворив детермінований еталон (silenceMaxAbs=${audio.silenceMaxAbs ?? "—"}, constant0.5Δ=${audio.constantSignalMaxDev ?? "—"}). Штатні рушії Chrome та Firefox рендерять точні 0.0 / 0.5 — пряма ознака інжекції шуму в аудіобуфер (audio:seed / --fingerprint-noise).`,
         audioDetails,
       ),
     );
@@ -1123,6 +1327,33 @@ export function analyzeHardwareSignals(input: {
           },
         ]
       : []),
+    ...(fontsAndRects.fontFaceLoadFonts
+      ? [
+          {
+            label: "FontFace.load()",
+            value:
+              fontsAndRects.fontFaceLoadFonts.length > 0
+                ? `${fontsAndRects.fontFaceLoadFonts.length}: ${fontsAndRects.fontFaceLoadFonts.slice(0, 10).join(", ")}${fontsAndRects.fontFaceLoadFonts.length > 10 ? "…" : ""}`
+                : "0",
+          },
+        ]
+      : []),
+    ...(fontsAndRects.inferredFontOsVersion
+      ? [
+          {
+            label: "Версія ОС за шрифтами",
+            value: fontsAndRects.inferredFontOsVersion,
+          },
+        ]
+      : []),
+    ...(fontsAndRects.desktopAppFonts && fontsAndRects.desktopAppFonts.length > 0
+      ? [
+          {
+            label: "Додатки за шрифтами",
+            value: fontsAndRects.desktopAppFonts.join(", "),
+          },
+        ]
+      : []),
   ];
 
   if (
@@ -1205,6 +1436,75 @@ export function analyzeHardwareSignals(input: {
     );
   }
 
+  const presentFonts = new Set<string>([
+    ...fontsAndRects.detectedFonts,
+    ...(fontsAndRects.fontFaceLoadFonts ?? []),
+  ]);
+  const macHiraginoGap =
+    claimedOs === "macos" &&
+    macExclCount >= 2 &&
+    presentFonts.has("Hiragino Sans GB") &&
+    !presentFonts.has("Hiragino Sans") &&
+    !presentFonts.has("Hiragino Kaku Gothic ProN");
+  const winSitkaGap =
+    claimedOs === "windows" &&
+    winExclCount >= 2 &&
+    presentFonts.has("Sitka Text") &&
+    !presentFonts.has("Sitka Small") &&
+    !presentFonts.has("Sitka Display");
+  if (macHiraginoGap || winSitkaGap) {
+    checks.push(
+      makeCheck(
+        "fonts_cross_os_pack_gap",
+        "fonts_rects",
+        "inaccuracy",
+        macHiraginoGap
+          ? "У наборі шрифтів macOS відсутні японські гарнітури Hiragino Sans / ProN"
+          : "У наборі шрифтів Windows відсутні накреслення Sitka Small / Sitka Display",
+        macHiraginoGap
+          ? "Знайдено Hiragino Sans GB, але повністю відсутні стандартні Hiragino Sans та Hiragino Kaku Gothic ProN — характерно для крос-ОС пакета шрифтів macOS на іншій хост-ОС."
+          : "Знайдено Sitka Text, але відсутні супутні накреслення Sitka Small і Sitka Display — характерно для крос-ОС пакета шрифтів Windows на Linux/macOS.",
+        fontDetails,
+      ),
+    );
+  }
+
+  if (fontsAndRects.optionalFontGroups) {
+    const og = fontsAndRects.optionalFontGroups;
+    if (claimedOs === "macos" && macExclCount >= 2) {
+      const missingMacGroups: string[] = [];
+      if (og.macDecorative.length === 0) missingMacGroups.push("decorative (Chalkduster / Zapfino / Phosphate)");
+      if (og.macPt.length === 0) missingMacGroups.push("PT (PT Sans / PT Serif / PT Mono)");
+      if (missingMacGroups.length > 0) {
+        checks.push(
+          makeCheck(
+            "fonts_macos_sip_group_hidden",
+            "fonts_rects",
+            "inaccuracy",
+            "У macOS повністю приховано штатну системну групу шрифтів",
+            `Попри наявність інших macOS-шрифтів, повністю відсутні вбудовані SIP-захищені групи: ${missingMacGroups.join(" і ")}. На реальній macOS ці шрифти встановлені завжди — характерно для вибіркового приховування груп шрифтів (OPTIONAL_FONT_GROUPS).`,
+            fontDetails,
+          ),
+        );
+      }
+    } else if (claimedOs === "linux") {
+      const histCount = og.linuxHistoricNoto.length;
+      const minCount = og.linuxMinorityNoto.length;
+      if ((histCount >= 2 && minCount === 0) || (minCount >= 2 && histCount === 0)) {
+        checks.push(
+          makeCheck(
+            "fonts_linux_noto_split",
+            "fonts_rects",
+            "inaccuracy",
+            "Вибіркове приховування скриптів Noto у Linux-профілі",
+            `Виявлено неприродний розрив між групами додаткових шрифтів Noto (historic=${histCount}/3, minority=${minCount}/3). Пакет fonts-noto-extra встановлює обидві групи разом — ознака штучної фільтрації списку шрифтів.`,
+            fontDetails,
+          ),
+        );
+      }
+    }
+  }
+
   if (
     fontsAndRects.domCrossCheck &&
     fontsAndRects.domCrossCheck.mismatches.length >= 2
@@ -1224,14 +1524,14 @@ export function analyzeHardwareSignals(input: {
   const winMajorVersion = claimedPlatformVersion
     ? Number.parseFloat(claimedPlatformVersion)
     : NaN;
-  if (
+  const win11VersionMismatchFired =
     claimedOs === "windows" &&
     Number.isFinite(winMajorVersion) &&
     winMajorVersion >= 13 &&
     Array.isArray(fontsAndRects.win11Fonts) &&
     fontsAndRects.win11Fonts.length === 0 &&
-    winExclCount >= 2
-  ) {
+    winExclCount >= 2;
+  if (win11VersionMismatchFired) {
     checks.push(
       makeCheck(
         "fonts_win11_version_mismatch",
@@ -1239,6 +1539,97 @@ export function analyzeHardwareSignals(input: {
         "inaccuracy",
         "Відсутні ексклюзивні шрифти Windows 11 при platformVersion >= 13",
         `Клієнт заявляє Windows 11 (platformVersion=${claimedPlatformVersion}), але не знайдено жодного системного шрифту Win11 (Segoe UI Variable / Segoe Fluent Icons / Sans Serif Collection).`,
+        fontDetails,
+      ),
+    );
+  }
+
+  if (fontsAndRects.fontFaceCheckAlwaysTrue === true) {
+    checks.push(
+      makeCheck(
+        "fonts_fontface_tamper",
+        "fonts_rects",
+        "problem",
+        "Підміна FontFaceSet.check() — повертає true для випадкових шрифтів",
+        "document.fonts.check() повернув true для неіснуючого випадкового імені шрифту. Ознака грубого перехоплення FontFaceSet для приховування набору системних шрифтів.",
+        fontDetails,
+      ),
+    );
+  }
+
+  if (fontsAndRects.fontFaceLoadFonts && fontsAndRects.fontFaceLoadFonts.length > 0) {
+    const ffWinCount = fontsAndRects.fontFaceLoadFonts.filter((f) =>
+      WINDOWS_EXCLUSIVE_FONTS.has(f),
+    ).length;
+    const ffMacCount = fontsAndRects.fontFaceLoadFonts.filter((f) =>
+      MACOS_EXCLUSIVE_FONTS.has(f),
+    ).length;
+    const ffLinCount = fontsAndRects.fontFaceLoadFonts.filter((f) =>
+      LINUX_EXCLUSIVE_FONTS.has(f),
+    ).length;
+
+    let ffLeakOs: string | null = null;
+    if (
+      claimedOs === "windows" &&
+      (ffMacCount >= 2 || (ffWinCount === 0 && ffLinCount >= 2))
+    ) {
+      ffLeakOs = ffMacCount >= 2 ? "macOS" : "Linux";
+    } else if (
+      claimedOs === "macos" &&
+      ((ffMacCount === 0 && (ffWinCount >= 2 || ffLinCount >= 2)) || ffWinCount >= 3)
+    ) {
+      ffLeakOs = ffWinCount >= 2 ? "Windows" : "Linux";
+    } else if (
+      claimedOs === "linux" &&
+      (ffMacCount >= 2 || (ffLinCount === 0 && ffWinCount >= 2))
+    ) {
+      ffLeakOs = ffMacCount >= 2 ? "macOS" : "Windows";
+    } else if (
+      claimedOs === "android" &&
+      (ffWinCount >= 2 || ffMacCount >= 2)
+    ) {
+      ffLeakOs = ffMacCount >= 2 ? "macOS" : "Windows";
+    }
+
+    if (ffLeakOs) {
+      checks.push(
+        makeCheck(
+          "fonts_fontface_os_mismatch",
+          "fonts_rects",
+          "problem",
+          `FontFace.load() / FontFaceSet.check() видає іншу ОС (${ffLeakOs})`,
+          `Через локальне завантаження FontFace виявлено ексклюзивні шрифти ${ffLeakOs} (win=${ffWinCount}, mac=${ffMacCount}, lin=${ffLinCount}) при заявленій ${claimedOs}. Ознака спуфінгу Canvas/DOM-метрик шрифтів без перехоплення FontFace API.`,
+          fontDetails,
+        ),
+      );
+    }
+  }
+
+  const inferredFontVer = fontsAndRects.inferredFontOsVersion ?? null;
+  if (
+    inferredFontVer &&
+    Number.isFinite(winMajorVersion) &&
+    ((claimedOs === "windows" &&
+      winMajorVersion >= 13 &&
+      !win11VersionMismatchFired &&
+      (inferredFontVer === "Windows 7" ||
+        inferredFontVer === "Windows 8" ||
+        inferredFontVer === "Windows 8.1" ||
+        inferredFontVer === "Windows 10")) ||
+      (claimedOs === "macos" &&
+        winMajorVersion >= 13 &&
+        (inferredFontVer === "macOS 10.9" ||
+          inferredFontVer === "macOS 10.10" ||
+          inferredFontVer === "macOS 10.11" ||
+          inferredFontVer === "macOS 10.12")))
+  ) {
+    checks.push(
+      makeCheck(
+        "fonts_os_version_mismatch",
+        "fonts_rects",
+        "inaccuracy",
+        `Версія ОС за шрифтами (${inferredFontVer}) старіша за заявлену (platformVersion=${claimedPlatformVersion})`,
+        `Профіль заявляє ${claimedOs} із platformVersion=${claimedPlatformVersion}, але сигнатура системних шрифтів відповідає ${inferredFontVer}.`,
         fontDetails,
       ),
     );
@@ -1453,6 +1844,14 @@ export function analyzeHardwareSignals(input: {
           },
         ]
       : []),
+    ...(voices.uriBackends
+      ? [
+          {
+            label: "VoiceURI бекенди (sapi/osx/speechd/apple)",
+            value: `${voices.uriBackends.sapi} / ${voices.uriBackends.osx} / ${voices.uriBackends.speechd} / ${voices.uriBackends.appleCom}`,
+          },
+        ]
+      : []),
     {
       label: "Приклади",
       value: voices.sampleNames.length > 0 ? voices.sampleNames.join(", ") : "немає",
@@ -1553,6 +1952,67 @@ export function analyzeHardwareSignals(input: {
     );
   }
 
+  const ub = voices.uriBackends;
+  if (ub) {
+    const uriLeaks: string[] = [];
+    if (
+      ub.sapi > 0 &&
+      (claimedOs === "macos" || claimedOs === "linux" || claimedOs === "ios" || claimedOs === "android")
+    ) {
+      uriLeaks.push(`Windows SAPI (urn:moz-tts:sapi: ×${ub.sapi})`);
+    }
+    if (
+      (ub.osx > 0 || ub.appleCom > 0) &&
+      (claimedOs === "windows" || claimedOs === "linux" || claimedOs === "android")
+    ) {
+      uriLeaks.push(`macOS/Apple (osx=${ub.osx}, com.apple=${ub.appleCom})`);
+    }
+    if (
+      ub.speechd > 0 &&
+      (claimedOs === "windows" || claimedOs === "macos" || claimedOs === "ios" || claimedOs === "android")
+    ) {
+      uriLeaks.push(`Linux speech-dispatcher (urn:moz-tts:speechd: ×${ub.speechd})`);
+    }
+    if (uriLeaks.length > 0) {
+      checks.push(
+        makeCheck(
+          "voices_uri_os_mismatch",
+          "os_env_engine",
+          "problem",
+          `voiceURI синтезатора мовлення видає іншу ОС (${claimedOs} vs бекенд)`,
+          `Поле SpeechSynthesisVoice.voiceURI розкриває реальний TTS-бекенд ОС: ${uriLeaks.join("; ")} при заявленій ОС ${claimedOs}.`,
+          voicesDetails,
+        ),
+      );
+    }
+  }
+
+  if (claimedBrowser === "firefox" && voices.supported && voices.total > 0) {
+    if ((claimedOs === "windows" || claimedOs === "linux") && Boolean(voices.defaultVoiceName)) {
+      checks.push(
+        makeCheck(
+          "voices_firefox_default_anomaly",
+          "os_env_engine",
+          "inaccuracy",
+          `Firefox на ${claimedOs} позначив голос за замовчуванням`,
+          `Штатний Firefox на Windows (SAPI) та Linux (speechd) не встановлює default=true жодному голосу, але зафіксовано "${voices.defaultVoiceName}". Ознака підміни голосів або маніфесту.`,
+          voicesDetails,
+        ),
+      );
+    } else if (claimedOs === "macos" && voices.total >= 5 && !voices.defaultVoiceName) {
+      checks.push(
+        makeCheck(
+          "voices_firefox_default_anomaly",
+          "os_env_engine",
+          "inaccuracy",
+          "Firefox на macOS не має голосу за замовчуванням (default=true)",
+          `При ${voices.total} голосах macOS штатний Firefox позначає один системний голос як default=true, однак жоден не обраний.`,
+          voicesDetails,
+        ),
+      );
+    }
+  }
+
   // 5b. Screen & Window Geometry
   const screenDetails: NetworkCheckDetail[] = [
     { label: "screen (W×H)", value: `${screen.width} × ${screen.height}` },
@@ -1562,7 +2022,7 @@ export function analyzeHardwareSignals(input: {
     { label: "DPR / Depth", value: `${screen.devicePixelRatio} / ${screen.colorDepth}-bit` },
     {
       label: "availTop / Left / Orient",
-      value: `${screen.availTop ?? 0} / ${screen.availLeft ?? 0} / ${screen.orientationType ?? "—"}`,
+      value: `${screen.availTop ?? 0} / ${screen.availLeft ?? 0} / ${screen.orientationType ?? "—"}${typeof screen.screenX === "number" ? ` (pos ${screen.screenX},${screen.screenY ?? 0})` : ""}`,
     },
     ...(screen.deviceWidthMatches !== undefined
       ? [
@@ -1573,6 +2033,35 @@ export function analyzeHardwareSignals(input: {
         ]
       : []),
   ];
+
+  const nonIntFields: Array<[string, number]> = [];
+  const intCandidates: Array<[string, number | null | undefined]> = [
+    ["screen.width", screen.width],
+    ["screen.height", screen.height],
+    ["screen.availWidth", screen.availWidth],
+    ["screen.availHeight", screen.availHeight],
+    ["screen.colorDepth", screen.colorDepth],
+    ["screen.pixelDepth", screen.pixelDepth],
+    ["hardwareConcurrency", hardware.hardwareConcurrency],
+    ["maxTouchPoints", hardware.maxTouchPoints],
+  ];
+  for (const [label, val] of intCandidates) {
+    if (typeof val === "number" && !Number.isInteger(val)) {
+      nonIntFields.push([label, val]);
+    }
+  }
+  if (nonIntFields.length > 0) {
+    checks.push(
+      makeCheck(
+        "env_trash_values",
+        "os_env_engine",
+        "problem",
+        "Дробові (нецілі) значення цілочисельних метрик екрана / CPU",
+        `Поля, що за специфікацією мають бути цілими, містять дробові значення: ${nonIntFields.map(([k, v]) => `${k}=${v}`).join(", ")}. Ознака наївного шуму на геттерах.`,
+        nonIntFields.map(([k, v]) => ({ label: k, value: String(v) })),
+      ),
+    );
+  }
 
   // screen.isExtended (Window Management API) існує лише в Chromium.
   if (claimedBrowser === "firefox" && typeof screen.isExtended === "boolean") {
@@ -1652,6 +2141,67 @@ export function analyzeHardwareSignals(input: {
         screenDetails,
       ),
     );
+  }
+
+  if (
+    !outerZero &&
+    screen.width > 0 &&
+    screen.height > 0 &&
+    screen.innerWidth <= screen.outerWidth + 4 &&
+    screen.innerHeight <= screen.outerHeight + 4 &&
+    (screen.outerWidth > screen.width + 32 ||
+      screen.outerHeight > screen.height + 32 ||
+      screen.innerWidth > screen.width + 4 ||
+      screen.innerHeight > screen.height + 4)
+  ) {
+    checks.push(
+      makeCheck(
+        "screen_window_exceeds_screen",
+        "os_env_engine",
+        screen.isExtended === true ? "inaccuracy" : "problem",
+        "Розміри вікна перевищують заявлений розмір екрана",
+        `Геометрія вікна (inner=${screen.innerWidth}×${screen.innerHeight}, outer=${screen.outerWidth}×${screen.outerHeight}) перевищує заявлений window.screen (${screen.width}×${screen.height}). Ознака підміни screen меншого розміру поверх реального вікна або розсинхрону window-fit.`,
+        screenDetails,
+      ),
+    );
+  }
+
+  if (
+    !outerZero &&
+    screen.width >= 1200 &&
+    screen.height >= 700 &&
+    typeof screen.screenX === "number" &&
+    typeof screen.screenY === "number"
+  ) {
+    const expectedW = Math.min(screen.width, Math.max(1024, Math.round(screen.width * 0.65)));
+    const expectedH = Math.min(screen.height, Math.max(480, Math.round(screen.height * 0.9)));
+    const matchesAliasPreset =
+      expectedW < screen.width - 40 &&
+      Math.abs(screen.outerWidth - expectedW) <= 4 &&
+      Math.abs(screen.outerHeight - expectedH) <= 4 &&
+      screen.screenX === 0 &&
+      (screen.screenY === 0 || screen.screenY === (screen.availTop ?? 0));
+    const macMenuBarOverlap =
+      claimedOs === "macos" &&
+      (screen.availTop ?? 0) >= 20 &&
+      screen.outerHeight < screen.height - 20 &&
+      screen.screenY === 0;
+    if (matchesAliasPreset || macMenuBarOverlap) {
+      checks.push(
+        makeCheck(
+          "screen_synthetic_window_preset",
+          "os_env_engine",
+          "inaccuracy",
+          macMenuBarOverlap
+            ? "Підозрілий Y-відступ вікна (screenY=0 поверх рядка меню macOS)"
+            : "Геометрія вікна відповідає синтетичному пресету запуску (0.65×0.90 у 0,0)",
+          macMenuBarOverlap
+            ? `Вікно (${screen.outerWidth}×${screen.outerHeight}) не у повноекранному режимі, але має screenY=0 при availTop=${screen.availTop ?? 0} px — характерно для примусового --window-position=0,0.`
+            : `Розмір вікна (${screen.outerWidth}×${screen.outerHeight}) у позиції (${screen.screenX},${screen.screenY}) збігається зі стандартною пропорцією 65%×90% від екрана ${screen.width}×${screen.height}.`,
+          screenDetails,
+        ),
+      );
+    }
   }
 
   if (
@@ -2036,6 +2586,25 @@ export function analyzeHardwareSignals(input: {
         hwDetails,
       ),
     );
+  } else if (
+    osEnv.cpuBenchmark?.supported &&
+    !resistance.timerPrecisionReduced &&
+    osEnv.cpuBenchmark.claimedCores >= 2 &&
+    osEnv.cpuBenchmark.claimedCores <= 12 &&
+    osEnv.cpuBenchmark.effectiveCores !== null &&
+    osEnv.cpuBenchmark.effectiveCores >= osEnv.cpuBenchmark.claimedCores * 1.5 &&
+    osEnv.cpuBenchmark.effectiveCores - osEnv.cpuBenchmark.claimedCores >= 3
+  ) {
+    checks.push(
+      makeCheck(
+        "hardware_cores_underreported",
+        "os_env_engine",
+        "inaccuracy",
+        `Реальна паралельна потужність CPU (~${osEnv.cpuBenchmark.effectiveCores} ядер) перевищує заявлені ${osEnv.cpuBenchmark.claimedCores}`,
+        `Паралельні Web Workers виконали обчислення з ефективним прискоренням ~${osEnv.cpuBenchmark.effectiveCores}x попри заявлені navigator.hardwareConcurrency=${osEnv.cpuBenchmark.claimedCores}. Ознака заниження кількості ядер антидетектом на потужному хості.`,
+        hwDetails,
+      ),
+    );
   }
 
   if (cssMedia.update === "none" || cssMedia.scripting === "none") {
@@ -2095,6 +2664,49 @@ export function analyzeHardwareSignals(input: {
         ],
       ),
     );
+  }
+
+  const wasmArch = osEnv.wasmArch;
+  if (wasmArch?.supported && wasmArch.inferredArch !== "unknown") {
+    const wasmDetails: NetworkCheckDetail[] = [
+      { label: "WASM CPU Arch", value: wasmArch.inferredArch },
+      { label: "sqrt(-1) bits", value: wasmArch.sqrtNegOneHex ?? "—" },
+      { label: "relaxed_trunc(NaN)", value: wasmArch.relaxedTruncNanHex ?? "—" },
+      { label: "relaxed_min(NaN,1)", value: wasmArch.relaxedMinHex ?? "—" },
+      { label: "Заявлена архітектура", value: claimedArch ?? "не передано" },
+    ];
+    const normArch = claimedArch?.toLowerCase().trim() ?? "";
+    const claimsX86 =
+      normArch.startsWith("x86") ||
+      (claimedOs === "linux" && /x86_64|amd64/i.test(userAgent ?? "")) ||
+      (navigatorPlatform != null && /Linux x86_64/i.test(navigatorPlatform));
+    const claimsArm = normArch === "arm" || normArch === "arm64" || /aarch64/i.test(userAgent ?? "");
+    const archContradicts =
+      (claimsX86 && wasmArch.inferredArch === "arm") ||
+      (claimsArm && wasmArch.inferredArch === "x86");
+    if (archContradicts) {
+      checks.push(
+        makeCheck(
+          "wasm_arch_mismatch",
+          "os_env_engine",
+          "problem",
+          "Архітектура CPU за WASM не збігається з заявленою",
+          `WASM NaN/SIMD біти (${wasmArch.sqrtNegOneHex ?? wasmArch.relaxedTruncNanHex}) вказують на ${wasmArch.inferredArch.toUpperCase()}, тоді як профіль заявляє ${claimsX86 ? "x86" : "ARM"}. Неможливо підробити через JS.`,
+          wasmDetails,
+        ),
+      );
+    } else {
+      checks.push(
+        makeCheck(
+          "wasm_arch_ok",
+          "os_env_engine",
+          "ok",
+          "Апаратна архітектура CPU за WASM узгоджена",
+          `WASM-інструкції відповідають ${wasmArch.inferredArch.toUpperCase()} (${wasmArch.sqrtNegOneHex ?? "—"}) і не суперечать профілю.`,
+          wasmDetails,
+        ),
+      );
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -2318,6 +2930,63 @@ export function analyzeHardwareSignals(input: {
     );
   }
 
+  const eme = mediaCodecs.eme;
+  if (eme?.supported) {
+    const emeDetails: NetworkCheckDetail[] = [
+      ...codecsDetails,
+      { label: "EME Widevine", value: String(eme.widevine) },
+      { label: "EME PlayReady", value: String(eme.playready) },
+    ];
+    if (claimedBrowser === "chrome" && claimedOs !== "windows" && eme.playready === true) {
+      checks.push(
+        makeCheck(
+          "eme_playready_chrome_leak",
+          "os_env_engine",
+          "problem",
+          "PlayReady CDM активний поза Windows/Edge",
+          `Браузер заявляє Chrome на ${claimedOs}, але requestMediaKeySystemAccess(\"com.microsoft.playready.recommendation\") повернув підтримку. Характерно для Edge на Windows або підміни UA/OS.`,
+          emeDetails,
+        ),
+      );
+    }
+    if (
+      webgl.readPixelsProbe?.supported &&
+      (webgl.readPixelsProbe.monoChromaNoisePixels ?? 0) > 0
+    ) {
+      const isFppGl =
+        claimedBrowser === "firefox" &&
+        (resistance.privacyBrowser === "Firefox RFP" || canvas.solidColorNoisePixels > 0);
+      checks.push(
+        makeCheck(
+          "webgl_monochrome_chroma_noise",
+          "webgl_webgpu",
+          isFppGl ? "inaccuracy" : "problem",
+          "Виявлено шум у каналах WebGL readPixels() на монохромному шейдері",
+          `Шейдер чисто сірого градієнта vec4(g, g, g, 1.0) повернув ${webgl.readPixelsProbe.monoChromaNoisePixels} пікселів із розходженням RGB-каналів (maxΔ=${webgl.readPixelsProbe.monoMaxChromaDelta ?? 0}). Ознака сталого per-channel шуму readPixels(), навіть коли hash1 === hash2.`,
+          webglDetails,
+        ),
+      );
+    }
+
+    if (
+      claimedBrowser === "chrome" &&
+      platformEstimate.isSecureContext &&
+      eme.widevine === false &&
+      (claimedOs === "windows" || claimedOs === "macos")
+    ) {
+      checks.push(
+        makeCheck(
+          "eme_widevine_missing",
+          "os_env_engine",
+          "inaccuracy",
+          "Відсутній Widevine CDM (EME)",
+          "requestMediaKeySystemAccess(\"com.widevine.alpha\") відхилено у безпечному контексті Chrome. Типово для чистого Chromium, Playwright/headless або збірки без Widevine CDM.",
+          emeDetails,
+        ),
+      );
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // 8. SVG Emoji Metrics & shift-svg (CreepJS)
   // ---------------------------------------------------------------------------
@@ -2388,7 +3057,57 @@ export function analyzeHardwareSignals(input: {
         label: "ОС за системним шрифтом",
         value: cssSystemStyles.inferredOsFromFonts,
       },
+      ...(cssSystemStyles.systemColors
+        ? [
+            {
+              label: "Highlight / SelectedItem / Accent",
+              value: `${cssSystemStyles.systemColors.Highlight ?? "—"} / ${cssSystemStyles.systemColors.SelectedItem ?? "—"} / ${cssSystemStyles.systemColors.AccentColor ?? "—"}`,
+            },
+          ]
+        : []),
     ];
+
+    if (cssSystemStyles.systemColors) {
+      const sc = cssSystemStyles.systemColors;
+      const hl = normalizeCssRgb(sc.Highlight);
+      const sel = normalizeCssRgb(sc.SelectedItem);
+      const acc = normalizeCssRgb(sc.AccentColor);
+      const isWinColor =
+        hl === "rgb(0, 120, 215)" ||
+        hl === "rgb(0, 120, 212)" ||
+        sel === "rgb(0, 120, 215)" ||
+        sel === "rgb(0, 120, 212)";
+      const isLinuxAdwaita =
+        hl === "rgb(53, 132, 228)" || sel === "rgb(53, 132, 228)";
+      const isMacColor =
+        (hl === "rgb(179, 215, 255)" ||
+          hl === "rgb(165, 205, 255)" ||
+          sel === "rgb(179, 215, 255)" ||
+          sel === "rgb(165, 205, 255)") &&
+        acc === "rgb(0, 122, 255)";
+
+      let leakedColorOs: string | null = null;
+      if (claimedOs === "macos" && (isWinColor || isLinuxAdwaita)) {
+        leakedColorOs = isWinColor ? "Windows" : "Linux (GTK Adwaita)";
+      } else if (claimedOs === "windows" && (isLinuxAdwaita || isMacColor)) {
+        leakedColorOs = isLinuxAdwaita ? "Linux (GTK Adwaita)" : "macOS";
+      } else if (claimedOs === "linux" && (isWinColor || isMacColor)) {
+        leakedColorOs = isWinColor ? "Windows" : "macOS";
+      }
+
+      if (leakedColorOs) {
+        checks.push(
+          makeCheck(
+            "css_system_color_os_mismatch",
+            "fonts_rects",
+            "problem",
+            `Системні CSS-кольори (Highlight / AccentColor) видають ${leakedColorOs}`,
+            `Заявлено ${claimedOs}, але системні CSS-кольори (Highlight="${sc.Highlight ?? "—"}", AccentColor="${sc.AccentColor ?? "—"}") належать палітрі ${leakedColorOs}. Типовий витік реальної хост-ОС у крос-ОС профілях, де ui.* кольори не перекриті.`,
+            cssDetails,
+          ),
+        );
+      }
+    }
 
     if (
       cssSystemStyles.inferredOsFromFonts !== "unknown" &&
@@ -2561,16 +3280,29 @@ export function analyzeHardwareSignals(input: {
       canvas.complexHash1 &&
       previousFingerprints.canvasHash !== canvas.complexHash1
     ) {
+      const lsbNoiseConfirmed = Boolean(
+        previousFingerprints.canvasRobustQ16 &&
+          canvas.robustQ16Hash &&
+          previousFingerprints.canvasRobustQ16 === canvas.robustQ16Hash,
+      );
       checks.push(
         makeCheck(
           "canvas_cross_session_drift",
           "canvas_fp",
           isFx ? "inaccuracy" : "problem",
           "Відбиток Canvas змінився між запусками в тому самому браузері",
-          `Попередній хеш ${previousFingerprints.canvasHash} ≠ поточний ${canvas.complexHash1} при незмінних UA/GPU/DPR — ознака сесійно-детермінованого шуму.`,
+          `Попередній хеш ${previousFingerprints.canvasHash} ≠ поточний ${canvas.complexHash1} при незмінних UA/GPU/DPR — ознака сесійно-детермінованого шуму.${lsbNoiseConfirmed ? " Квантований q16-хеш при цьому збігається, що підтверджує малоамплітудний LSB-шум поверх того самого рендера/GPU." : ""}`,
           [
             { label: "Попередній Canvas", value: previousFingerprints.canvasHash },
             { label: "Поточний Canvas", value: canvas.complexHash1 },
+            ...(canvas.robustQ16Hash
+              ? [
+                  {
+                    label: "Robust Q16 (prev / curr)",
+                    value: `${previousFingerprints.canvasRobustQ16 ?? "—"} / ${canvas.robustQ16Hash}`,
+                  },
+                ]
+              : []),
           ],
         ),
       );
@@ -2599,16 +3331,29 @@ export function analyzeHardwareSignals(input: {
       webgl.readPixelsProbe?.hash1 &&
       previousFingerprints.webglReadPixelsHash !== webgl.readPixelsProbe.hash1
     ) {
+      const glLsbConfirmed = Boolean(
+        previousFingerprints.webglRobustQ16 &&
+          webgl.readPixelsProbe.robustQ16Hash &&
+          previousFingerprints.webglRobustQ16 === webgl.readPixelsProbe.robustQ16Hash,
+      );
       checks.push(
         makeCheck(
           "webgl_cross_session_drift",
           "webgl_webgpu",
           isFx ? "inaccuracy" : "problem",
           "Відбиток WebGL readPixels() змінився між запусками",
-          `Попередній хеш ${previousFingerprints.webglReadPixelsHash} ≠ поточний ${webgl.readPixelsProbe.hash1} при незмінному GPU.`,
+          `Попередній хеш ${previousFingerprints.webglReadPixelsHash} ≠ поточний ${webgl.readPixelsProbe.hash1} при незмінному GPU.${glLsbConfirmed ? " Квантований q16-хеш при цьому ідентичний (LSB-шум)." : ""}`,
           [
             { label: "Попередній WebGL", value: previousFingerprints.webglReadPixelsHash },
             { label: "Поточний WebGL", value: webgl.readPixelsProbe.hash1 },
+            ...(webgl.readPixelsProbe.robustQ16Hash
+              ? [
+                  {
+                    label: "WebGL Q16 (prev / curr)",
+                    value: `${previousFingerprints.webglRobustQ16 ?? "—"} / ${webgl.readPixelsProbe.robustQ16Hash}`,
+                  },
+                ]
+              : []),
           ],
         ),
       );

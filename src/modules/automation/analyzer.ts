@@ -41,6 +41,10 @@ export function analyzeAutomationSignals(input: {
   submission: AutomationSubmission;
   claimedBrowser?: ClaimedBrowser;
   claimedOs?: ClaimedOs;
+  workerUserAgent?: string | null;
+  fnToStringTampered?: boolean;
+  webglWorkerMismatch?: boolean;
+  webglRenderer?: string | null;
 }): NetworkCheck[] {
   const checks: NetworkCheck[] = [];
   const { webdriver, cdp, headlessEnv, permissions, behavior } = input.submission;
@@ -180,7 +184,7 @@ export function analyzeAutomationSignals(input: {
   const cdpDetails: NetworkCheckDetail[] = [
     {
       label: "Runtime.enable / DevTools",
-      value: cdp.runtimeEnableDetected ? "активний" : "не зафіксовано",
+      value: `${cdp.runtimeEnableDetected ? "активний" : "не зафіксовано"}${cdp.workerRuntimeEnableDetected ? " (+Worker)" : ""}`,
     },
     {
       label: "Error.stack trap (Chrome <=136)",
@@ -224,7 +228,9 @@ export function analyzeAutomationSignals(input: {
   // Пастки Error.stack / prepareStackTrace / Error.name спрацьовують і при
   // відкритих DevTools у звичайному браузері. Без фреймів автоматизації це
   // спостереження про інспекцію, а не доказ автоматизації.
-  const inspectionOnly = cdp.runtimeEnableDetected && allSourceUrlLeaks.length === 0;
+  const anyRuntimeEnable =
+    cdp.runtimeEnableDetected || Boolean(cdp.workerRuntimeEnableDetected);
+  const inspectionOnly = anyRuntimeEnable && allSourceUrlLeaks.length === 0;
   if (inspectionOnly) {
     const triggers: string[] = [];
     if (cdp.errorStackGetterTriggered) triggers.push("Error.stack getter");
@@ -234,6 +240,9 @@ export function analyzeAutomationSignals(input: {
     }
     if (cdp.domElementIdGetterTriggered) {
       triggers.push("DOM element id getter");
+    }
+    if (cdp.workerRuntimeEnableDetected) {
+      triggers.push("Worker Runtime.enable");
     }
     checks.push(
       makeCheck(
@@ -245,7 +254,7 @@ export function analyzeAutomationSignals(input: {
         cdpDetails,
       ),
     );
-  } else if (cdp.runtimeEnableDetected || allSourceUrlLeaks.length > 0) {
+  } else if (anyRuntimeEnable || allSourceUrlLeaks.length > 0) {
     const triggers: string[] = [];
     if (cdp.errorStackGetterTriggered) triggers.push("Error.stack getter");
     if (cdp.prepareStackTraceTriggered) triggers.push("Error.prepareStackTrace (Chrome 137+)");
@@ -254,6 +263,9 @@ export function analyzeAutomationSignals(input: {
     }
     if (cdp.domElementIdGetterTriggered) {
       triggers.push("DOM element id getter");
+    }
+    if (cdp.workerRuntimeEnableDetected) {
+      triggers.push("Worker Runtime.enable");
     }
     if (allSourceUrlLeaks.length > 0) {
       triggers.push(`фрейми автоматизації в Error.stack (${allSourceUrlLeaks[0]})`);
@@ -410,6 +422,84 @@ export function analyzeAutomationSignals(input: {
     claimedOs === "android" ||
     claimedOs === "ios";
 
+  const ch = headlessEnv.creepHeuristics;
+  const likeHeadlessSignals = ch
+    ? {
+        noChrome: claimedBrowser === "chrome" && !isMobile && !headlessEnv.hasWindowChrome,
+        hasPermissionsBug:
+          claimedBrowser === "chrome" &&
+          permissions.permissionsQueryState === "prompt" &&
+          permissions.notificationPermission === "denied",
+        noPlugins: claimedBrowser === "chrome" && !isMobile && headlessEnv.pluginsCount === 0,
+        noMimeTypes:
+          claimedBrowser === "chrome" &&
+          !isMobile &&
+          (headlessEnv.mimeTypesCount ?? 0) === 0,
+        notificationIsDenied:
+          claimedBrowser === "chrome" && permissions.notificationPermission === "denied",
+        hasKnownBgColor:
+          claimedOs === "windows" &&
+          (headlessEnv.chromiumMajor ?? 0) >= 138 &&
+          headlessEnv.activeTextLight === "rgb(255, 0, 0)" &&
+          !headlessEnv.forcedColorsActive,
+        prefersLightColor: ch.prefersLightColor,
+        uaDataIsBlank: ch.uaDataPlatformBlank,
+        pdfIsDisabled: headlessEnv.pdfViewerEnabled === false,
+        noTaskbar: ch.noTaskbar,
+        hasVvpScreenRes: ch.vvpMatchesScreen,
+        hasSwiftShader: Boolean(
+          input.webglRenderer && /SwiftShader/i.test(input.webglRenderer),
+        ),
+        noWebShare: ch.noWebShare,
+      }
+    : null;
+
+  const likeHeadlessKeys = likeHeadlessSignals
+    ? (Object.keys(likeHeadlessSignals) as Array<keyof typeof likeHeadlessSignals>)
+    : [];
+  const likeHeadlessTrueKeys = likeHeadlessSignals
+    ? likeHeadlessKeys.filter((k) => likeHeadlessSignals[k])
+    : [];
+  const likeHeadlessRating =
+    likeHeadlessKeys.length > 0
+      ? Math.round((likeHeadlessTrueKeys.length / likeHeadlessKeys.length) * 100)
+      : null;
+
+  const headlessRatingSignals = ch
+    ? {
+        webDriverIsOn:
+          webdriver.webdriver === true || webdriver.webdriverTypeof === "undefined",
+        hasHeadlessUA: headlessEnv.hasHeadlessUa || ch.hasHeadlessAppVersion,
+        hasHeadlessWorkerUA: Boolean(
+          input.workerUserAgent && /HeadlessChrome/i.test(input.workerUserAgent),
+        ),
+      }
+    : null;
+  const headlessRating = headlessRatingSignals
+    ? Math.round(
+        (Object.values(headlessRatingSignals).filter(Boolean).length /
+          Object.keys(headlessRatingSignals).length) *
+          100,
+      )
+    : null;
+
+  const stealthSignals = ch
+    ? {
+        hasIframeProxy: ch.detachedSrcdocContentWindow,
+        hasHighChromeIndex:
+          claimedBrowser === "chrome" && !isMobile && ch.highChromeKeyIndex,
+        hasBadChromeRuntime: ch.badChromeRuntime,
+        hasToStringProxy: Boolean(input.fnToStringTampered),
+        hasBadWebGL: Boolean(input.webglWorkerMismatch),
+      }
+    : null;
+  const stealthTrueCount = stealthSignals
+    ? Object.values(stealthSignals).filter(Boolean).length
+    : 0;
+  const stealthRating = stealthSignals
+    ? Math.round((stealthTrueCount / Object.keys(stealthSignals).length) * 100)
+    : null;
+
   const headlessDetails: NetworkCheckDetail[] = [
     {
       label: "window.chrome / plugins",
@@ -427,11 +517,19 @@ export function analyzeAutomationSignals(input: {
       label: "ActiveText (light)",
       value: headlessEnv.activeTextLight ?? "—",
     },
+    ...(likeHeadlessRating !== null
+      ? [
+          {
+            label: "LikeHeadless / Headless / Stealth",
+            value: `${likeHeadlessRating}% (${likeHeadlessTrueKeys.join(", ") || "—"}) / ${headlessRating ?? 0}% / ${stealthRating ?? 0}%`,
+          },
+        ]
+      : []),
   ];
 
   const hardHeadlessReasons: string[] = [];
-  if (headlessEnv.hasHeadlessUa) {
-    hardHeadlessReasons.push("HeadlessChrome у User-Agent або brands");
+  if (headlessEnv.hasHeadlessUa || ch?.hasHeadlessAppVersion) {
+    hardHeadlessReasons.push("HeadlessChrome у User-Agent, brands або appVersion");
   }
   if (headlessEnv.isChromium && !isMobile && !headlessEnv.hasWindowChrome) {
     hardHeadlessReasons.push("відсутній window.chrome у десктопному Chromium (chrome-headless-shell)");
@@ -524,6 +622,25 @@ export function analyzeAutomationSignals(input: {
       (wcShape.loadTimesKeysCount < 10 || wcShape.loadTimesKeysCount > 16)
     ) {
       wcReasons.push(`loadTimes() має ${wcShape.loadTimesKeysCount} ключів (у Chrome 13)`);
+    }
+    if (
+      typeof wcShape.loadTimesRequestTimeDeltaMs === "number" &&
+      Math.abs(wcShape.loadTimesRequestTimeDeltaMs) > 60_000
+    ) {
+      wcReasons.push(
+        `loadTimes().requestTime відстоїть від timeOrigin на ${wcShape.loadTimesRequestTimeDeltaMs} мс`,
+      );
+    }
+    const navNextHop = cdp.documentInterception.nextHopProtocol;
+    if (
+      wcShape.loadTimesConnectionInfo &&
+      navNextHop &&
+      ((wcShape.loadTimesConnectionInfo === "h2" && navNextHop === "http/1.1") ||
+        (wcShape.loadTimesConnectionInfo === "http/1.1" && navNextHop === "h2"))
+    ) {
+      wcReasons.push(
+        `loadTimes().connectionInfo="${wcShape.loadTimesConnectionInfo}" суперечить nextHopProtocol="${navNextHop}"`,
+      );
     }
     if (wcShape.appIsInstalled === true) {
       wcReasons.push("chrome.app.isInstalled === true на звичайній сторінці");
@@ -626,6 +743,115 @@ export function analyzeAutomationSignals(input: {
         softHeadlessReasons.length === 1
           ? `Жорстких ознак немає. Допоміжна характеристика (без штрафу): ${softHeadlessReasons[0]}.`
           : "window.chrome, PluginArray, viewport, any-pointer, RTT та системний колір ActiveText відповідають живому браузеру.",
+        headlessDetails,
+      ),
+    );
+  }
+
+  if (ch?.detachedSrcdocContentWindow) {
+    checks.push(
+      makeCheck(
+        "stealth_iframe_proxy",
+        "automation_cdp",
+        "problem",
+        "Підміна HTMLIFrameElement.contentWindow на від'єднаному <iframe srcdoc>",
+        "Невставлений у DOM <iframe srcdoc> вже має непустий contentWindow — типова ознака стелс-перехоплення contentWindow.",
+        headlessDetails,
+      ),
+    );
+  }
+
+  if (ch?.badChromeRuntime) {
+    checks.push(
+      makeCheck(
+        "stealth_chrome_runtime_mock",
+        "automation_cdp",
+        "problem",
+        "Фейковий JS-мок chrome.runtime.sendMessage / connect",
+        "Методи chrome.runtime мають властивість prototype або конструюються через new без TypeError — ознака стелс-обгортки window.chrome.",
+        headlessDetails,
+      ),
+    );
+  }
+
+  if (ch?.pluginLies && ch.pluginLies.length > 0) {
+    checks.push(
+      makeCheck(
+        "plugins_cross_integrity_lies",
+        "automation_cdp",
+        "problem",
+        "Порушена цілісність зв'язків PluginArray ↔ MimeTypeArray",
+        `Виявлено структурні суперечності у navigator.plugins / navigator.mimeTypes: ${ch.pluginLies.join(", ")}.`,
+        [
+          ...headlessDetails,
+          { label: "Plugin lies", value: ch.pluginLies.join(", ") },
+        ],
+      ),
+    );
+  }
+
+  if (claimedBrowser === "chrome" && ch?.uaDataPlatformBlank) {
+    checks.push(
+      makeCheck(
+        "headless_uadata_blank",
+        "automation_cdp",
+        "problem",
+        "Порожня платформа у navigator.userAgentData (headless / спуфінг)",
+        'navigator.userAgentData.platform або getHighEntropyValues(["platform"]) повернув порожній рядок "" — характерно для старого Headless Chrome або зламаної підміни Client Hints.',
+        headlessDetails,
+      ),
+    );
+  }
+
+  if (input.workerUserAgent && /HeadlessChrome/i.test(input.workerUserAgent)) {
+    checks.push(
+      makeCheck(
+        "headless_worker_ua",
+        "automation_cdp",
+        "problem",
+        "HeadlessChrome виявлено у Web Worker User-Agent",
+        `Worker navigator.userAgent містить "HeadlessChrome" ("${input.workerUserAgent}") — підміна UA не торкнулася воркерів.`,
+        [
+          ...headlessDetails,
+          { label: "Worker User-Agent", value: input.workerUserAgent },
+        ],
+      ),
+    );
+  }
+
+  if (claimedBrowser === "chrome" && !isMobile && ch?.highChromeKeyIndex) {
+    const otherStealthActive =
+      ch.detachedSrcdocContentWindow ||
+      ch.badChromeRuntime ||
+      Boolean(input.fnToStringTampered) ||
+      Boolean(input.webglWorkerMismatch);
+    checks.push(
+      makeCheck(
+        "stealth_chrome_key_order",
+        "automation_cdp",
+        otherStealthActive ? "problem" : "inaccuracy",
+        "Пізній індекс ключа window.chrome у властивостях window",
+        'Властивість "chrome" знаходиться серед останніх 50 ключів Object.keys(window) / Object.getOwnPropertyNames(window), що типово для інжектованого стелс-мока у headless.',
+        headlessDetails,
+      ),
+    );
+  }
+
+  if (
+    claimedBrowser === "chrome" &&
+    !isMobile &&
+    likeHeadlessRating !== null &&
+    likeHeadlessTrueKeys.length >= 5 &&
+    likeHeadlessRating >= 45 &&
+    hardHeadlessReasons.length === 0
+  ) {
+    checks.push(
+      makeCheck(
+        "headless_like_rating_high",
+        "automation_cdp",
+        "inaccuracy",
+        `Високий зведений індекс Like-Headless (${likeHeadlessRating}%)`,
+        `Збіг ${likeHeadlessTrueKeys.length} непрямих ознак headless (${likeHeadlessTrueKeys.join(", ")}).`,
         headlessDetails,
       ),
     );
@@ -1098,6 +1324,16 @@ export function analyzeAutomationSignals(input: {
   if ((mouse.coalescedZeroCount ?? 0) > 0) {
     syntheticPointerReasons.push(
       `порожній getCoalescedEvents() (${mouse.coalescedZeroCount} подій)`,
+    );
+  }
+  if (behavior.clickWithoutPointerDown) {
+    syntheticPointerReasons.push(
+      "клік відбувся без попередньої події pointerdown (синтетичний click())",
+    );
+  }
+  if ((mouse.mozInputSourceZeroCount ?? 0) > 0) {
+    syntheticPointerReasons.push(
+      `mozInputSource === 0 у Gecko (${mouse.mozInputSourceZeroCount} подій)`,
     );
   }
   if (

@@ -375,6 +375,12 @@ export function normalizeTlsProbePayload(
     : null;
   const hdrTlsEch = proxyTrusted ? asString(proxyHeaders.get("x-tls-ech")) : null;
   const hdrTlsPq = proxyTrusted ? asString(proxyHeaders.get("x-tls-pq")) : null;
+  const hdrTlsLegacyKyber = proxyTrusted
+    ? asString(proxyHeaders.get("x-tls-legacy-kyber"))
+    : null;
+  const hdrTlsFirstCipher = proxyTrusted
+    ? asString(proxyHeaders.get("x-tls-first-cipher"))
+    : null;
   const hdrTlsKsGroups = proxyTrusted ? asString(proxyHeaders.get("x-tls-key-share-groups")) : null;
   const hdrTlsKsLen = proxyTrusted ? asNumber(proxyHeaders.get("x-tls-key-share-len")) : null;
   const hdrTlsPqKs = proxyTrusted ? asString(proxyHeaders.get("x-tls-pq-key-share")) : null;
@@ -410,6 +416,7 @@ export function normalizeTlsProbePayload(
     : null;
   const hdrNavUir = proxyTrusted ? asString(proxyHeaders.get("x-nav-uir")) : null;
   const hdrNavPriority = proxyTrusted ? asString(proxyHeaders.get("x-nav-priority")) : null;
+  const hdrHttpPriority = proxyTrusted ? asString(proxyHeaders.get("x-http-priority")) : null;
   const hdrQuicVersion = proxyTrusted ? asString(proxyHeaders.get("x-quic-version")) : null;
   const hdrQuicJa4 = proxyTrusted ? asString(proxyHeaders.get("x-quic-ja4")) : null;
   const hdrQuicJa4Raw = proxyTrusted ? asString(proxyHeaders.get("x-quic-ja4-raw")) : null;
@@ -479,6 +486,8 @@ export function normalizeTlsProbePayload(
         certCompression: parseCsvList(hdrTlsCertComp),
         hasEch: parseBoolStr(hdrTlsEch),
         hasPqKeyExchange: parseBoolStr(hdrTlsPq),
+        hasLegacyKyber: parseBoolStr(hdrTlsLegacyKyber),
+        firstCipher: hdrTlsFirstCipher,
         keyShareGroups: parseCsvList(hdrTlsKsGroups),
         keyShareLen: hdrTlsKsLen,
         hasPqKeyShare: parseBoolStr(hdrTlsPqKs),
@@ -522,6 +531,7 @@ export function normalizeTlsProbePayload(
         navSecFetchUser: hdrNavSecFetchUser,
         navUpgradeInsecureRequests: hdrNavUir,
         navPriority: hdrNavPriority,
+        reqPriority: hdrHttpPriority,
       },
       quic:
         hdrQuicJa4 || hdrQuicTp || hdrQuicVersion

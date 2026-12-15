@@ -56,6 +56,10 @@ interface CallableInspection {
   objectCreateToStringThrows: boolean | null;
   objectCreateToStringV8FrameOk: boolean | null;
   reflectOwnKeysValid: boolean | null;
+  newInstanceThrowsTypeError: boolean | null;
+  classExtendsThrowsTypeError: boolean | null;
+  nullProtoToStringThrows: boolean | null;
+  strictArgsCallerThrows: boolean | null;
   automationStackFrame: string | null;
 }
 
@@ -63,7 +67,7 @@ const NATIVE_FN_REGEX =
   /^function\s*(?:[\w$\s]*)\(\)\s*\{\s*\[native code\]\s*\}$/;
 
 const AUTOMATION_FRAME_REGEX =
-  /pptr:|UtilityScript\.|newHandler\.<computed>/;
+  /pptr:|UtilityScript\.|newHandler\.<computed>|chrome-extension:\/\/|moz-extension:\/\//i;
 
 const V8_OBJECT_CREATE_FRAME_OK = /at Function\.toString/;
 const V8_OBJECT_CREATE_PROXY_FRAME = /at Object\.toString/;
@@ -201,10 +205,9 @@ function readRealmFromGlobal(
   let temporalTimeZone: string | null = null;
   let temporalOffsetMinutes: number | null = null;
   try {
-    const temporalObj = (
-      (win as unknown as { Temporal?: TemporalLike } | undefined)?.Temporal ??
-      (globalThis as unknown as { Temporal?: TemporalLike }).Temporal
-    );
+    const temporalObj = win
+      ? (win as unknown as { Temporal?: TemporalLike }).Temporal
+      : (globalThis as unknown as { Temporal?: TemporalLike }).Temporal;
     if (temporalObj?.Now) {
       if (typeof temporalObj.Now.timeZoneId === "function") {
         temporalTimeZone = String(temporalObj.Now.timeZoneId() ?? "") || null;
@@ -770,6 +773,8 @@ function collectWorkerRealmAsync(echoUrl, done) {
       model: null,
       uaFullVersion: null,
       fullVersionList: [],
+      wow64: null,
+      formFactors: [],
       allHighEntropyEmpty: false
     };
 
@@ -794,7 +799,9 @@ function collectWorkerRealmAsync(echoUrl, done) {
         "bitness",
         "model",
         "platformVersion",
-        "fullVersionList"
+        "fullVersionList",
+        "wow64",
+        "formFactors"
       ]).then(function(high) {
         if (high && typeof high === "object") {
           if (Array.isArray(high.brands)) uaSnap.brands = mapBrands(high.brands);
@@ -805,6 +812,8 @@ function collectWorkerRealmAsync(echoUrl, done) {
           uaSnap.model = typeof high.model === "string" ? high.model : null;
           uaSnap.uaFullVersion = typeof high.uaFullVersion === "string" ? high.uaFullVersion : null;
           uaSnap.fullVersionList = mapBrands(high.fullVersionList);
+          uaSnap.wow64 = typeof high.wow64 === "boolean" ? high.wow64 : null;
+          uaSnap.formFactors = Array.isArray(high.formFactors) ? high.formFactors.map(String) : [];
           uaSnap.allHighEntropyEmpty = (
             uaSnap.architecture === "" &&
             uaSnap.model === "" &&
@@ -1189,8 +1198,8 @@ function checkCyclicProto(fn: unknown): boolean | null {
   try {
     Object.setPrototypeOf(fn, Object.create(fn as object));
     return false;
-  } catch {
-    return true;
+  } catch (error) {
+    return error instanceof TypeError;
   } finally {
     try {
       if (Object.getPrototypeOf(fn) !== origProto) {
@@ -1241,6 +1250,84 @@ function checkReflectOwnKeys(fn: unknown, isConstructor = false): boolean | null
     return keys === (isConstructor ? "length,name,prototype" : "length,name");
   } catch {
     return null;
+  }
+}
+
+function checkNewInstanceThrows(
+  fn: unknown,
+  isConstructor = false,
+): boolean | null {
+  if (typeof fn !== "function" || isConstructor) return null;
+  try {
+    void new (fn as new () => unknown)();
+    return false;
+  } catch (error) {
+    return error instanceof TypeError;
+  }
+}
+
+function checkClassExtendsThrows(
+  fn: unknown,
+  isConstructor = false,
+): boolean | null {
+  if (typeof fn !== "function" || isConstructor) return null;
+  try {
+    class Fake extends (fn as new () => object) {}
+    void Fake;
+    return false;
+  } catch (error) {
+    return error instanceof TypeError;
+  }
+}
+
+function checkNullProtoToStringThrows(fn: unknown): boolean | null {
+  if (typeof fn !== "function") return null;
+  let origProto: object | null = null;
+  try {
+    if (!Object.isExtensible(fn)) return null;
+    origProto = Object.getPrototypeOf(fn);
+  } catch {
+    return null;
+  }
+  try {
+    Object.setPrototypeOf(fn, null);
+    (fn as { toString: () => string }).toString();
+    return false;
+  } catch (error) {
+    return error instanceof TypeError;
+  } finally {
+    try {
+      if (Object.getPrototypeOf(fn) !== origProto) {
+        Object.setPrototypeOf(fn, origProto);
+      }
+    } catch {
+      // ignore restore failure
+    }
+  }
+}
+
+function checkStrictArgsCaller(fn: unknown): boolean | null {
+  if (typeof fn !== "function") return null;
+  try {
+    if (
+      Object.getOwnPropertyDescriptor(fn, "arguments") !== undefined ||
+      Object.getOwnPropertyDescriptor(fn, "caller") !== undefined ||
+      (typeof Reflect !== "undefined" &&
+        (Reflect.getOwnPropertyDescriptor(fn, "arguments") !== undefined ||
+          Reflect.getOwnPropertyDescriptor(fn, "caller") !== undefined))
+    ) {
+      return false;
+    }
+  } catch {
+    return null;
+  }
+  try {
+    const f = fn as { arguments?: unknown; caller?: unknown };
+    void f.arguments;
+    void f.caller;
+    return false;
+  } catch (error) {
+    return error instanceof TypeError;
   }
 }
 
@@ -1335,6 +1422,26 @@ async function inspectNativeCallable(
     );
   }
 
+  const newInstanceThrowsTypeError = checkNewInstanceThrows(fn, isConstructor);
+  if (newInstanceThrowsTypeError === false) {
+    issues.push("new fn() не викинув TypeError (ознака JS-конструктора замість нативного API)");
+  }
+
+  const classExtendsThrowsTypeError = checkClassExtendsThrows(fn, isConstructor);
+  if (classExtendsThrowsTypeError === false) {
+    issues.push("class extends fn не викинув TypeError");
+  }
+
+  const nullProtoToStringThrows = checkNullProtoToStringThrows(fn);
+  if (nullProtoToStringThrows === false) {
+    issues.push("Object.setPrototypeOf(fn, null).toString() не викинув TypeError");
+  }
+
+  const strictArgsCallerThrows = checkStrictArgsCaller(fn);
+  if (strictArgsCallerThrows === false) {
+    issues.push("fn.arguments / fn.caller доступні без TypeError (sloppy-mode обгортка)");
+  }
+
   const receiverRes = await checkIllegalReceiverAndStack(fn, checkReceiver);
   if (receiverRes.throwsTypeError === false) {
     issues.push("Illegal invocation на Object.create(null) не викидає TypeError");
@@ -1361,6 +1468,10 @@ async function inspectNativeCallable(
     objectCreateToStringThrows: objectCreateRes.throwsTypeError,
     objectCreateToStringV8FrameOk: objectCreateRes.v8FrameOk,
     reflectOwnKeysValid,
+    newInstanceThrowsTypeError,
+    classExtendsThrowsTypeError,
+    nullProtoToStringThrows,
+    strictArgsCallerThrows,
     automationStackFrame: receiverRes.automationStackFrame,
   };
 }
@@ -1418,6 +1529,10 @@ async function inspectGetter(
       objectCreateToStringThrows: null,
       objectCreateToStringV8FrameOk: null,
       reflectOwnKeysValid: null,
+      newInstanceThrowsTypeError: null,
+      classExtendsThrowsTypeError: null,
+      nullProtoToStringThrows: null,
+      strictArgsCallerThrows: null,
       automationStackFrame: null,
       issues,
     };
@@ -1492,6 +1607,10 @@ async function inspectMethod(
       objectCreateToStringThrows: null,
       objectCreateToStringV8FrameOk: null,
       reflectOwnKeysValid: null,
+      newInstanceThrowsTypeError: null,
+      classExtendsThrowsTypeError: null,
+      nullProtoToStringThrows: null,
+      strictArgsCallerThrows: null,
       automationStackFrame: null,
       issues,
     };
@@ -1624,6 +1743,8 @@ async function collectWorkerUaDataSnapshot(
     model: null,
     uaFullVersion: null,
     fullVersionList: [],
+    wow64: null,
+    formFactors: [],
     allHighEntropyEmpty: false,
   };
 
@@ -1639,6 +1760,8 @@ async function collectWorkerUaDataSnapshot(
         "model",
         "platformVersion",
         "fullVersionList",
+        "wow64",
+        "formFactors",
       ]),
       new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
     ]);
@@ -1654,6 +1777,10 @@ async function collectWorkerUaDataSnapshot(
       snap.uaFullVersion =
         typeof high.uaFullVersion === "string" ? high.uaFullVersion : null;
       snap.fullVersionList = mapBrands(high.fullVersionList);
+      snap.wow64 = typeof high.wow64 === "boolean" ? high.wow64 : null;
+      snap.formFactors = Array.isArray(high.formFactors)
+        ? high.formFactors.map(String)
+        : [];
       snap.allHighEntropyEmpty =
         snap.architecture === "" &&
         snap.model === "" &&
@@ -1704,6 +1831,8 @@ async function collectPrototypeTamper(
 
   const navigatorOwnProps =
     typeof navigator !== "undefined" ? Object.getOwnPropertyNames(navigator) : [];
+  const navigatorOwnSymbolsCount =
+    typeof navigator !== "undefined" ? Object.getOwnPropertySymbols(navigator).length : 0;
 
   const tasks: Array<Promise<ApiIntegrityEntry>> = [];
 
@@ -1722,7 +1851,28 @@ async function collectPrototypeTamper(
     "mimeTypes",
     "vendor",
     "pdfViewerEnabled",
+    "appVersion",
+    "productSub",
   ];
+  if (navProto) {
+    for (const optProp of ["oscpu", "buildID"]) {
+      if (Object.getOwnPropertyDescriptor(navProto, optProp)) {
+        navGetters.push(optProp);
+      }
+    }
+    if (typeof (navProto as { sendBeacon?: unknown }).sendBeacon === "function") {
+      tasks.push(
+        inspectMethod(
+          "Navigator.prototype",
+          typeof navigator !== "undefined" ? navigator : null,
+          navProto,
+          "sendBeacon",
+          1,
+          cleanFnToString,
+        ),
+      );
+    }
+  }
   if (typeof navigator !== "undefined" && "deviceMemory" in navigator) {
     navGetters.push("deviceMemory");
   }
@@ -1737,14 +1887,22 @@ async function collectPrototypeTamper(
 
   // Screen.prototype getters
   const screenProto = typeof Screen !== "undefined" ? Screen.prototype : null;
-  for (const prop of [
+  const screenGetters = [
     "width",
     "height",
     "availWidth",
     "availHeight",
     "colorDepth",
     "pixelDepth",
-  ]) {
+  ];
+  if (screenProto) {
+    for (const optScreenProp of ["availLeft", "availTop"]) {
+      if (Object.getOwnPropertyDescriptor(screenProto, optScreenProp)) {
+        screenGetters.push(optScreenProp);
+      }
+    }
+  }
+  for (const prop of screenGetters) {
     tasks.push(
       inspectGetter("Screen.prototype", window.screen, screenProto, prop, cleanFnToString),
     );
@@ -1782,6 +1940,100 @@ async function collectPrototypeTamper(
         ),
       );
     }
+  }
+
+  // Element.prototype geometry getters
+  if (typeof Element !== "undefined" && Element.prototype) {
+    for (const prop of ["clientWidth", "clientHeight", "scrollWidth", "scrollHeight"]) {
+      if (Object.getOwnPropertyDescriptor(Element.prototype, prop)) {
+        tasks.push(
+          inspectGetter(
+            "Element.prototype",
+            divEl,
+            Element.prototype,
+            prop,
+            cleanFnToString,
+          ),
+        );
+      }
+    }
+  }
+
+  // DOMRectReadOnly.prototype getters
+  if (typeof DOMRectReadOnly !== "undefined" && DOMRectReadOnly.prototype) {
+    for (const prop of ["x", "y", "width", "height", "top", "right", "bottom", "left"]) {
+      if (Object.getOwnPropertyDescriptor(DOMRectReadOnly.prototype, prop)) {
+        tasks.push(
+          inspectGetter(
+            "DOMRectReadOnly.prototype",
+            null,
+            DOMRectReadOnly.prototype,
+            prop,
+            cleanFnToString,
+          ),
+        );
+      }
+    }
+  }
+
+  // FontFace.prototype
+  if (typeof FontFace !== "undefined" && FontFace.prototype) {
+    for (const prop of ["family", "status"]) {
+      if (Object.getOwnPropertyDescriptor(FontFace.prototype, prop)) {
+        tasks.push(
+          inspectGetter(
+            "FontFace.prototype",
+            null,
+            FontFace.prototype,
+            prop,
+            cleanFnToString,
+          ),
+        );
+      }
+    }
+    if (typeof FontFace.prototype.load === "function") {
+      tasks.push(
+        inspectMethod(
+          "FontFace.prototype",
+          null,
+          FontFace.prototype,
+          "load",
+          0,
+          cleanFnToString,
+        ),
+      );
+    }
+  }
+
+  // CSSStyleDeclaration & CSS2Properties (Gecko)
+  if (
+    typeof CSSStyleDeclaration !== "undefined" &&
+    CSSStyleDeclaration.prototype &&
+    typeof CSSStyleDeclaration.prototype.setProperty === "function"
+  ) {
+    tasks.push(
+      inspectMethod(
+        "CSSStyleDeclaration.prototype",
+        null,
+        CSSStyleDeclaration.prototype,
+        "setProperty",
+        2,
+        cleanFnToString,
+      ),
+    );
+  }
+  const css2Proto = (globalThis as unknown as { CSS2Properties?: { prototype?: { setProperty?: unknown } } }).CSS2Properties?.prototype;
+  if (css2Proto && typeof css2Proto.setProperty === "function") {
+    tasks.push(
+      inspectMethod(
+        "CSS2Properties.prototype",
+        null,
+        css2Proto as object,
+        "setProperty",
+        2,
+        cleanFnToString,
+      ),
+    );
   }
 
   // Canvas / OffscreenCanvas / WebGL / DOM / Audio / Intl / Permissions / Math methods
@@ -1840,7 +2092,83 @@ async function collectPrototypeTamper(
         2,
         cleanFnToString,
       ),
+      inspectMethod(
+        "CanvasRenderingContext2D.prototype",
+        null,
+        CanvasRenderingContext2D.prototype,
+        "isPointInPath",
+        2,
+        cleanFnToString,
+      ),
+      inspectMethod(
+        "CanvasRenderingContext2D.prototype",
+        null,
+        CanvasRenderingContext2D.prototype,
+        "fillText",
+        3,
+        cleanFnToString,
+      ),
+      inspectMethod(
+        "CanvasRenderingContext2D.prototype",
+        null,
+        CanvasRenderingContext2D.prototype,
+        "strokeText",
+        3,
+        cleanFnToString,
+      ),
+      inspectMethod(
+        "CanvasRenderingContext2D.prototype",
+        null,
+        CanvasRenderingContext2D.prototype,
+        "getLineDash",
+        0,
+        cleanFnToString,
+      ),
+      inspectGetter(
+        "CanvasRenderingContext2D.prototype",
+        null,
+        CanvasRenderingContext2D.prototype,
+        "font",
+        cleanFnToString,
+      ),
     );
+  }
+
+  if (
+    typeof OffscreenCanvasRenderingContext2D !== "undefined" &&
+    OffscreenCanvasRenderingContext2D.prototype
+  ) {
+    const octxProto = OffscreenCanvasRenderingContext2D.prototype;
+    for (const [mName, mLen] of [
+      ["getImageData", 4],
+      ["measureText", 1],
+      ["isPointInPath", 2],
+      ["isPointInStroke", 2],
+    ] as const) {
+      if (typeof (octxProto as unknown as Record<string, unknown>)[mName] === "function") {
+        tasks.push(
+          inspectMethod(
+            "OffscreenCanvasRenderingContext2D.prototype",
+            null,
+            octxProto,
+            mName,
+            mLen,
+            cleanFnToString,
+          ),
+        );
+      }
+    }
+    if (Object.getOwnPropertyDescriptor(octxProto, "font")) {
+      tasks.push(
+        inspectGetter(
+          "OffscreenCanvasRenderingContext2D.prototype",
+          null,
+          octxProto,
+          "font",
+          cleanFnToString,
+        ),
+      );
+    }
   }
 
   if (typeof WebGLRenderingContext !== "undefined") {
@@ -1875,6 +2203,14 @@ async function collectPrototypeTamper(
         WebGLRenderingContext.prototype,
         "readPixels",
         7,
+        cleanFnToString,
+      ),
+      inspectMethod(
+        "WebGLRenderingContext.prototype",
+        null,
+        WebGLRenderingContext.prototype,
+        "bufferData",
+        3,
         cleanFnToString,
       ),
     );
@@ -1912,6 +2248,14 @@ async function collectPrototypeTamper(
         WebGL2RenderingContext.prototype,
         "readPixels",
         7,
+        cleanFnToString,
+      ),
+      inspectMethod(
+        "WebGL2RenderingContext.prototype",
+        null,
+        WebGL2RenderingContext.prototype,
+        "bufferData",
+        3,
         cleanFnToString,
       ),
     );
@@ -2011,6 +2355,31 @@ async function collectPrototypeTamper(
         1,
         cleanFnToString,
       ),
+      inspectMethod(
+        "AnalyserNode.prototype",
+        null,
+        AnalyserNode.prototype,
+        "getByteFrequencyData",
+        1,
+        cleanFnToString,
+      ),
+    );
+  }
+
+  if (
+    typeof BiquadFilterNode !== "undefined" &&
+    BiquadFilterNode.prototype &&
+    typeof BiquadFilterNode.prototype.getFrequencyResponse === "function"
+  ) {
+    tasks.push(
+      inspectMethod(
+        "BiquadFilterNode.prototype",
+        null,
+        BiquadFilterNode.prototype,
+        "getFrequencyResponse",
+        3,
+        cleanFnToString,
+      ),
     );
   }
 
@@ -2035,8 +2404,55 @@ async function collectPrototypeTamper(
       "Date.prototype",
       null,
       Date.prototype,
+      "toTimeString",
+      0,
+      cleanFnToString,
+    ),
+    inspectMethod(
+      "Date.prototype",
+      null,
+      Date.prototype,
+      "toDateString",
+      0,
+      cleanFnToString,
+    ),
+    inspectMethod(
+      "Date.prototype",
+      null,
+      Date.prototype,
       "toLocaleString",
       0,
+      cleanFnToString,
+    ),
+    inspectMethod(
+      "Date.prototype",
+      null,
+      Date.prototype,
+      "toLocaleDateString",
+      0,
+      cleanFnToString,
+    ),
+    inspectMethod(
+      "Date.prototype",
+      null,
+      Date.prototype,
+      "toLocaleTimeString",
+      0,
+      cleanFnToString,
+    ),
+    inspectGetter(
+      "Intl.DateTimeFormat.prototype",
+      null,
+      Intl.DateTimeFormat.prototype,
+      "format",
+      cleanFnToString,
+    ),
+    inspectMethod(
+      "Intl.DateTimeFormat.prototype",
+      null,
+      Intl.DateTimeFormat.prototype,
+      "formatToParts",
+      1,
       cleanFnToString,
     ),
     inspectMethod(
@@ -2056,6 +2472,18 @@ async function collectPrototypeTamper(
       cleanFnToString,
     ),
   );
+  if (typeof Intl.RelativeTimeFormat !== "undefined" && Intl.RelativeTimeFormat.prototype) {
+    tasks.push(
+      inspectMethod(
+        "Intl.RelativeTimeFormat.prototype",
+        null,
+        Intl.RelativeTimeFormat.prototype,
+        "resolvedOptions",
+        0,
+        cleanFnToString,
+      ),
+    );
+  }
 
   if (typeof RTCPeerConnection !== "undefined") {
     tasks.push(
@@ -2129,7 +2557,75 @@ async function collectPrototypeTamper(
         0,
         cleanFnToString,
       ),
+      inspectMethod(
+        "SVGTextContentElement.prototype",
+        null,
+        SVGTextContentElement.prototype,
+        "getExtentOfChar",
+        1,
+        cleanFnToString,
+      ),
+      inspectMethod(
+        "SVGTextContentElement.prototype",
+        null,
+        SVGTextContentElement.prototype,
+        "getSubStringLength",
+        2,
+        cleanFnToString,
+      ),
     );
+  }
+
+  if (typeof TextMetrics !== "undefined" && TextMetrics.prototype) {
+    for (const prop of ["width", "actualBoundingBoxAscent", "actualBoundingBoxDescent"]) {
+      if (Object.getOwnPropertyDescriptor(TextMetrics.prototype, prop)) {
+        tasks.push(
+          inspectGetter(
+            "TextMetrics.prototype",
+            null,
+            TextMetrics.prototype,
+            prop,
+            cleanFnToString,
+          ),
+        );
+      }
+    }
+  }
+
+  if (
+    typeof StorageManager !== "undefined" &&
+    StorageManager.prototype &&
+    typeof StorageManager.prototype.estimate === "function"
+  ) {
+    tasks.push(
+      inspectMethod(
+        "StorageManager.prototype",
+        typeof navigator !== "undefined" ? (navigator.storage as unknown as object) : null,
+        StorageManager.prototype,
+        "estimate",
+        0,
+        cleanFnToString,
+      ),
+    );
+  }
+
+  if (
+    typeof IntersectionObserverEntry !== "undefined" &&
+    IntersectionObserverEntry.prototype
+  ) {
+    for (const prop of ["boundingClientRect", "intersectionRect"]) {
+      if (Object.getOwnPropertyDescriptor(IntersectionObserverEntry.prototype, prop)) {
+        tasks.push(
+          inspectGetter(
+            "IntersectionObserverEntry.prototype",
+            null,
+            IntersectionObserverEntry.prototype,
+            prop,
+            cleanFnToString,
+          ),
+        );
+      }
+    }
   }
 
   if (typeof SVGGraphicsElement !== "undefined") {
@@ -2354,6 +2850,7 @@ async function collectPrototypeTamper(
     behemothToStringMatch,
     srcdocSharesRealm,
     navigatorOwnProps,
+    navigatorOwnSymbolsCount,
     entries,
   };
 }
@@ -2493,13 +2990,36 @@ function collectIntlInfo(): IntlInfo {
 function collectNavigatorIdentity(): NavigatorIdentityInfo {
   const nav = (
     typeof navigator !== "undefined" ? navigator : {}
-  ) as NavigatorWithExtra;
+  ) as NavigatorWithExtra & {
+    connection?: unknown;
+    globalPrivacyControl?: boolean;
+  };
+  let hasWebkitAppRegion = false;
+  let hasMozFocusRing = false;
+  try {
+    if (typeof CSS !== "undefined" && typeof CSS.supports === "function") {
+      hasWebkitAppRegion = CSS.supports("-webkit-app-region", "drag");
+      hasMozFocusRing = CSS.supports("selector(:-moz-focusring)");
+    }
+  } catch {
+    hasWebkitAppRegion = false;
+    hasMozFocusRing = false;
+  }
   return {
     platform: typeof nav.platform === "string" ? nav.platform : "",
     vendor: typeof nav.vendor === "string" ? nav.vendor : "",
     productSub: typeof nav.productSub === "string" ? nav.productSub : "",
     oscpu: typeof nav.oscpu === "string" ? nav.oscpu : null,
     buildID: typeof nav.buildID === "string" ? nav.buildID : null,
+    appVersion: typeof nav.appVersion === "string" ? nav.appVersion : undefined,
+    hasNavigatorConnection:
+      typeof navigator !== "undefined" && "connection" in navigator,
+    hasWebkitAppRegion,
+    hasMozFocusRing,
+    globalPrivacyControl:
+      typeof nav.globalPrivacyControl === "boolean"
+        ? nav.globalPrivacyControl
+        : null,
   };
 }
 

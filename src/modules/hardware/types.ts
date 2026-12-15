@@ -12,6 +12,11 @@ export interface CanvasProbeData {
   putImageDataDiffPixels?: number;
   isPointInPathValid?: boolean | null;
   colorSpace?: string | null;
+  aaBlackRgbNoisePixels?: number;
+  aaGrayChromaNoisePixels?: number;
+  aaGrayMaxChromaDelta?: number;
+  robustQ16Hash?: string | null;
+  alphaMaskHash?: string | null;
   error?: string;
 }
 
@@ -66,6 +71,9 @@ export interface WebGlGpuProbeData {
     nonEmpty: boolean;
     readPixelsVsDataUrlDiffCount?: number;
     readPixelsVsDataUrlMaxDelta?: number;
+    monoChromaNoisePixels?: number;
+    monoMaxChromaDelta?: number;
+    robustQ16Hash?: string | null;
   };
   webgpu: {
     supported: boolean;
@@ -123,6 +131,11 @@ export interface AudioProbeData {
   analyserSilentUniqueCount: number | null;
   iframeHash?: string | null;
   iframeMismatch?: boolean;
+  compressorReduction1?: number | null;
+  compressorReduction2?: number | null;
+  iframeCompressorReduction?: number | null;
+  silenceMaxAbs?: number | null;
+  constantSignalMaxDev?: number | null;
   error?: string;
 }
 
@@ -137,6 +150,16 @@ export interface FontsRectsProbeData {
   domCrossCheck?: {
     tested: number;
     mismatches: string[];
+  };
+  fontFaceLoadFonts?: string[];
+  fontFaceCheckAlwaysTrue?: boolean;
+  inferredFontOsVersion?: string | null;
+  desktopAppFonts?: string[];
+  optionalFontGroups?: {
+    macDecorative: string[];
+    macPt: string[];
+    linuxHistoricNoto: string[];
+    linuxMinorityNoto: string[];
   };
   totalTested: number;
   clientRects: {
@@ -162,6 +185,13 @@ export interface OsEnvProbeData {
     localCount: number;
     defaultVoiceName?: string | null;
     defaultVoiceLang?: string | null;
+    uriBackends?: {
+      sapi: number;
+      osx: number;
+      speechd: number;
+      appleCom: number;
+    };
+    sampleUris?: string[];
     sampleNames: string[];
     windowsMatches: string[];
     appleMatches: string[];
@@ -181,6 +211,8 @@ export interface OsEnvProbeData {
     devicePixelRatio: number;
     availTop?: number;
     availLeft?: number;
+    screenX?: number;
+    screenY?: number;
     orientationType?: string | null;
     deviceWidthMatches?: boolean | null;
     dprMatches?: boolean | null;
@@ -264,6 +296,14 @@ export interface OsEnvProbeData {
     scripting?: "enabled" | "initial-only" | "none" | null;
     prefersContrast?: "more" | "less" | "custom" | "no-preference" | null;
   };
+  wasmArch?: {
+    supported: boolean;
+    sqrtNegOneHex: string | null;
+    relaxedTruncNanHex: string | null;
+    relaxedMinHex: string | null;
+    inferredArch: "arm" | "x86" | "unknown";
+    error?: string;
+  };
 }
 
 export interface PlatformEstimateProbeData {
@@ -313,6 +353,11 @@ export interface MediaCodecsProbeData {
     decodeSw: Record<string, boolean>;
     encodeHw: Record<string, boolean>;
   };
+  eme?: {
+    supported: boolean;
+    widevine: boolean | null;
+    playready: boolean | null;
+  };
 }
 
 export interface SvgMetricsProbeData {
@@ -333,6 +378,7 @@ export interface CssSystemStylesProbeData {
   colorsCount: number;
   colorsHash: string | null;
   fontsHash: string | null;
+  systemColors?: Record<string, string>;
   systemFonts: Record<string, string>;
   inferredOsFromFonts: "windows" | "macos" | "linux" | "unknown";
 }
@@ -366,8 +412,10 @@ export interface ResistanceProbeData {
 export interface CanvasCrossApiProbeData {
   mainHash: string | null;
   workerHash: string | null;
+  iframeHash?: string | null;
   roundtripHash: string | null;
   blobRoundtripHash?: string | null;
+  workerBlobRoundtripHash?: string | null;
   textMetrics?: {
     hash: string | null;
     repeatDiff: number;

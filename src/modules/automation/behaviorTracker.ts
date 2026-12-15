@@ -133,6 +133,9 @@ export class BehaviorTracker {
   private pointerDownTrustedCount = 0;
   private pointerDownZeroButtonsCount = 0;
   private pointerDownEmptyTypeCount = 0;
+  private pointerDownSeen = false;
+  private clickWithoutPointerDown = false;
+  private mozInputSourceZeroCount = 0;
   private maxEventTimeDriftMs: number | null = null;
   private untrustedEventCount = 0;
   private totalEventsObserved = 0;
@@ -208,10 +211,15 @@ export class BehaviorTracker {
   private onPointerDown = (e: PointerEvent) => {
     this.totalEventsObserved += 1;
     if (!e.isTrusted) this.untrustedEventCount += 1;
+    this.pointerDownSeen = true;
     const isTouch = e.pointerType === "touch";
     if (isTouch) this.touchEventsCount += 1;
     if (isCoordinateLeak(e, isTouch)) {
       this.coordLeakCount += 1;
+    }
+    const mozInput = (e as unknown as { mozInputSource?: unknown }).mozInputSource;
+    if (typeof mozInput === "number" && mozInput === 0) {
+      this.mozInputSourceZeroCount += 1;
     }
     // Справжній pointerdown завжди має натиснуту кнопку (buttons > 0) і
     // непорожній pointerType; сирі CDP/скриптові події часто шлють 0 і "".
@@ -318,6 +326,12 @@ export class BehaviorTracker {
     this.maxCoalescedLen = 0;
     this.pointerDownCount = 0;
     this.pointerDownZeroPressureCount = 0;
+    this.pointerDownTrustedCount = 0;
+    this.pointerDownZeroButtonsCount = 0;
+    this.pointerDownEmptyTypeCount = 0;
+    this.pointerDownSeen = false;
+    this.clickWithoutPointerDown = false;
+    this.mozInputSourceZeroCount = 0;
     this.maxEventTimeDriftMs = null;
     this.untrustedEventCount = 0;
     this.totalEventsObserved = 0;
@@ -358,6 +372,7 @@ export class BehaviorTracker {
     pageY?: number;
     screenX?: number;
     screenY?: number;
+    mozInputSource?: number;
   }): void {
     this.totalEventsObserved += 1;
     if (!event.isTrusted) this.untrustedEventCount += 1;
@@ -379,6 +394,18 @@ export class BehaviorTracker {
       this.points.length === 0 &&
       !isTouch &&
       (event.clientX !== 0 || event.clientY !== 0);
+    this.clickWithoutPointerDown =
+      !this.pointerDownSeen &&
+      !isTouch &&
+      event.detail > 0 &&
+      (event.clientX !== 0 || event.clientY !== 0);
+    if (
+      typeof event.mozInputSource === "number" &&
+      event.mozInputSource === 0 &&
+      (event.detail > 0 || event.pointerType === "mouse" || isTouch)
+    ) {
+      this.mozInputSourceZeroCount += 1;
+    }
 
     this.clickDocumentHasFocus =
       typeof document !== "undefined" && typeof document.hasFocus === "function"
@@ -491,6 +518,7 @@ export class BehaviorTracker {
       coordLeakCount: this.coordLeakCount,
       clickCoordLeak: this.clickCoordLeak,
       clickWithoutMouseMove: this.clickWithoutMouseMove,
+      clickWithoutPointerDown: this.clickWithoutPointerDown,
       clickDocumentHasFocus: this.clickDocumentHasFocus,
       clickStackLeaks: this.clickStackLeaks,
       clickBareStackFiles: this.clickBareStackFiles,
@@ -515,6 +543,7 @@ export class BehaviorTracker {
         pointerDownTrustedCount: this.pointerDownTrustedCount,
         pointerDownZeroButtonsCount: this.pointerDownZeroButtonsCount,
         pointerDownEmptyTypeCount: this.pointerDownEmptyTypeCount,
+        mozInputSourceZeroCount: this.mozInputSourceZeroCount,
         maxEventTimeDriftMs: this.maxEventTimeDriftMs,
       },
       touchEventsCount: this.touchEventsCount,

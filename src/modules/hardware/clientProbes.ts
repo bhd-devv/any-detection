@@ -116,6 +116,28 @@ function hashStringHex(input: string): string {
   );
 }
 
+function computeRobustPixelHashes(pixels: ArrayLike<number>): {
+  robustQ16Hash: string | null;
+  alphaMaskHash: string | null;
+} {
+  if (!pixels || pixels.length < 4) {
+    return { robustQ16Hash: null, alphaMaskHash: null };
+  }
+  const q = new Uint8Array(pixels.length);
+  const pixelCount = Math.floor(pixels.length / 4);
+  const mask = new Uint8Array(pixelCount);
+  for (let i = 0; i < pixels.length; i += 1) {
+    q[i] = ((pixels[i] ?? 0) + 8) >> 4;
+  }
+  for (let i = 0; i < pixelCount; i += 1) {
+    mask[i] = (pixels[i * 4 + 3] ?? 0) > 0 ? 1 : 0;
+  }
+  return {
+    robustQ16Hash: fnv1aHex(q),
+    alphaMaskHash: fnv1aHex(mask),
+  };
+}
+
 function renderComplexScene(canvas: HTMLCanvasElement): {
   dataUrl: string;
   pixels: Uint8ClampedArray;
@@ -183,6 +205,7 @@ function collectCanvasProbe(): CanvasProbeData {
 
     const complexHash1 = hashStringHex(r1.dataUrl);
     const complexHash2 = hashStringHex(r2.dataUrl);
+    const { robustQ16Hash, alphaMaskHash } = computeRobustPixelHashes(r1.pixels);
     let complexPixelDiffCount = 0;
     let complexMaxChannelDelta = 0;
 
@@ -286,7 +309,17 @@ function collectCanvasProbe(): CanvasProbeData {
         const inside1 = kCtx.isPointInPath(20, 20);
         const outside1 = kCtx.isPointInPath(5, 5);
         const inside2 = kCtx.isPointInPath(20, 20);
-        isPointInPathValid = inside1 === true && inside2 === true && outside1 === false;
+        kCtx.beginPath();
+        kCtx.arc(50, 50, 25, 0, Math.PI * 2);
+        kCtx.arc(50, 50, 10, 0, Math.PI * 2);
+        const holeEvenOdd = kCtx.isPointInPath(50, 50, "evenodd");
+        const ringEvenOdd = kCtx.isPointInPath(68, 50, "evenodd");
+        isPointInPathValid =
+          inside1 === true &&
+          inside2 === true &&
+          outside1 === false &&
+          holeEvenOdd === false &&
+          ringEvenOdd === true;
       }
     } catch {
       // ignore
@@ -305,6 +338,75 @@ function collectCanvasProbe(): CanvasProbeData {
       colorSpace = null;
     }
 
+    let aaBlackRgbNoisePixels = 0;
+    let aaGrayChromaNoisePixels = 0;
+    let aaGrayMaxChromaDelta = 0;
+    try {
+      // Trap A: pure #000000 anti-aliased shape on transparent background — R=G=B=0 always
+      const blackAa = document.createElement("canvas");
+      blackAa.width = 64;
+      blackAa.height = 64;
+      const baCtx = blackAa.getContext("2d", { willReadFrequently: true });
+      if (baCtx) {
+        baCtx.clearRect(0, 0, 64, 64);
+        baCtx.fillStyle = "#000000";
+        baCtx.beginPath();
+        baCtx.arc(32, 32, 22, 0, Math.PI * 2);
+        baCtx.fill();
+        baCtx.strokeStyle = "#000000";
+        baCtx.lineWidth = 2.5;
+        baCtx.beginPath();
+        baCtx.moveTo(6, 56);
+        baCtx.bezierCurveTo(20, 8, 44, 56, 58, 12);
+        baCtx.stroke();
+        const bd = baCtx.getImageData(0, 0, 64, 64).data;
+        for (let i = 0; i < bd.length; i += 4) {
+          if (bd[i] !== 0 || bd[i + 1] !== 0 || bd[i + 2] !== 0) {
+            aaBlackRgbNoisePixels += 1;
+          }
+        }
+      }
+
+      // Trap B: pure grayscale vector AA & gradient — native rasterizers always emit R===G===B
+      const grayAa = document.createElement("canvas");
+      grayAa.width = 64;
+      grayAa.height = 64;
+      const gaCtx = grayAa.getContext("2d", { willReadFrequently: true });
+      if (gaCtx) {
+        gaCtx.fillStyle = "rgb(64, 64, 64)";
+        gaCtx.fillRect(0, 0, 64, 64);
+        const grad = gaCtx.createRadialGradient(32, 32, 4, 32, 32, 28);
+        grad.addColorStop(0, "rgb(220, 220, 220)");
+        grad.addColorStop(1, "rgb(40, 40, 40)");
+        gaCtx.fillStyle = grad;
+        gaCtx.beginPath();
+        gaCtx.arc(32, 32, 24, 0, Math.PI * 2);
+        gaCtx.fill();
+        gaCtx.strokeStyle = "rgb(192, 192, 192)";
+        gaCtx.lineWidth = 3;
+        gaCtx.beginPath();
+        gaCtx.arc(32, 32, 20, 0, Math.PI * 2);
+        gaCtx.stroke();
+        gaCtx.beginPath();
+        gaCtx.moveTo(8, 52);
+        gaCtx.bezierCurveTo(26, 6, 40, 58, 56, 18);
+        gaCtx.stroke();
+        const gd = gaCtx.getImageData(0, 0, 64, 64).data;
+        for (let i = 0; i < gd.length; i += 4) {
+          const r = gd[i] ?? 0;
+          const g = gd[i + 1] ?? 0;
+          const b = gd[i + 2] ?? 0;
+          if (r !== g || g !== b) {
+            aaGrayChromaNoisePixels += 1;
+            const delta = Math.max(r, g, b) - Math.min(r, g, b);
+            if (delta > aaGrayMaxChromaDelta) aaGrayMaxChromaDelta = delta;
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+
     return {
       supported: true,
       complexHash1,
@@ -319,6 +421,11 @@ function collectCanvasProbe(): CanvasProbeData {
       putImageDataDiffPixels,
       isPointInPathValid,
       colorSpace,
+      aaBlackRgbNoisePixels,
+      aaGrayChromaNoisePixels,
+      aaGrayMaxChromaDelta,
+      robustQ16Hash,
+      alphaMaskHash,
     };
   } catch (error) {
     return {
@@ -441,6 +548,83 @@ function renderWebGlSceneOnce(): {
     const dataUrl = canvas.toDataURL("image/png");
     const dataUrlHash = hashStringHex(dataUrl);
     return { readPixelsHash, dataUrlHash, dataUrl, pixels, nonEmpty };
+  } catch {
+    return null;
+  }
+}
+
+function probeWebGlMonochromeNoise(): {
+  monoChromaNoisePixels: number;
+  monoMaxChromaDelta: number;
+} | null {
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = 48;
+    canvas.height = 48;
+    const gl = (canvas.getContext("webgl", { preserveDrawingBuffer: true, antialias: false }) ||
+      canvas.getContext("experimental-webgl", { preserveDrawingBuffer: true, antialias: false })) as WebGLRenderingContext | null;
+    if (!gl) return null;
+
+    const vsSrc =
+      "attribute vec2 aPos; attribute float aGray; varying float vGray; void main(){ gl_Position=vec4(aPos,0.0,1.0); vGray=aGray; }";
+    const fsSrc =
+      "precision mediump float; varying float vGray; void main(){ gl_FragColor=vec4(vGray,vGray,vGray,1.0); }";
+
+    const compile = (type: number, src: string) => {
+      const sh = gl.createShader(type);
+      if (!sh) return null;
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      return gl.getShaderParameter(sh, gl.COMPILE_STATUS) ? sh : null;
+    };
+    const vs = compile(gl.VERTEX_SHADER, vsSrc);
+    const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) return null;
+    const prog = gl.createProgram();
+    if (!prog) return null;
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return null;
+    gl.useProgram(prog);
+
+    const data = new Float32Array([
+      -0.85, -0.8, 0.2,
+       0.85, -0.75, 0.5,
+       0.0,   0.85, 0.85,
+    ]);
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+
+    const aPos = gl.getAttribLocation(prog, "aPos");
+    const aGray = gl.getAttribLocation(prog, "aGray");
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 12, 0);
+    gl.enableVertexAttribArray(aGray);
+    gl.vertexAttribPointer(aGray, 1, gl.FLOAT, false, 12, 8);
+
+    gl.viewport(0, 0, 48, 48);
+    gl.clearColor(0.25, 0.25, 0.25, 1.0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.finish();
+
+    const pixels = new Uint8Array(48 * 48 * 4);
+    gl.readPixels(0, 0, 48, 48, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    let monoChromaNoisePixels = 0;
+    let monoMaxChromaDelta = 0;
+    for (let i = 0; i < pixels.length; i += 4) {
+      const r = pixels[i] ?? 0;
+      const g = pixels[i + 1] ?? 0;
+      const b = pixels[i + 2] ?? 0;
+      if (r !== g || g !== b) {
+        monoChromaNoisePixels += 1;
+        const delta = Math.max(r, g, b) - Math.min(r, g, b);
+        if (delta > monoMaxChromaDelta) monoMaxChromaDelta = delta;
+      }
+    }
+    return { monoChromaNoisePixels, monoMaxChromaDelta };
   } catch {
     return null;
   }
@@ -1156,6 +1340,8 @@ async function collectWebGlGpuProbe(): Promise<WebGlGpuProbeData> {
 
   const rp1 = renderWebGlSceneOnce();
   const rp2 = rp1 ? renderWebGlSceneOnce() : null;
+  const monoGl = rp1 ? probeWebGlMonochromeNoise() : null;
+  const glRobust = rp1 ? computeRobustPixelHashes(rp1.pixels).robustQ16Hash : null;
   const [rpVsData, workerGlRp] = await Promise.all([
     rp1 ? compareWebGlReadPixelsToDataUrl(rp1.pixels, rp1.dataUrl, 64, 64) : Promise.resolve(null),
     rp1 ? probeWorkerWebGlReadPixels() : Promise.resolve({ hash: null, nonEmpty: false, error: undefined }),
@@ -1174,6 +1360,9 @@ async function collectWebGlGpuProbe(): Promise<WebGlGpuProbeData> {
           nonEmpty: rp1.nonEmpty && rp2.nonEmpty,
           readPixelsVsDataUrlDiffCount: rpVsData?.diffCount,
           readPixelsVsDataUrlMaxDelta: rpVsData?.maxDelta,
+          monoChromaNoisePixels: monoGl?.monoChromaNoisePixels,
+          monoMaxChromaDelta: monoGl?.monoMaxChromaDelta,
+          robustQ16Hash: glRobust,
         }
       : {
           supported: false,
@@ -1228,6 +1417,7 @@ async function runSingleAudioRender(
   sum: number;
   hash: string;
   copyFromChannelDiffCount: number;
+  compressorReduction: number | null;
 }> {
   const ctx = new OfflineCtx(1, 44100, 44100);
   const osc = ctx.createOscillator();
@@ -1275,6 +1465,10 @@ async function runSingleAudioRender(
       repr += slice[i].toFixed(8) + ",";
     }
   }
+  const compressorReduction =
+    typeof comp.reduction === "number" && Number.isFinite(comp.reduction)
+      ? Number(comp.reduction.toFixed(6))
+      : null;
 
   return {
     sampleRate: ctx.sampleRate,
@@ -1283,6 +1477,7 @@ async function runSingleAudioRender(
     sum,
     hash: hashStringHex(`${sum.toFixed(10)}|${repr}`),
     copyFromChannelDiffCount,
+    compressorReduction,
   };
 }
 
@@ -1298,6 +1493,61 @@ function measureAnalyserSilentUniqueCount(
   } catch {
     return null;
   }
+}
+
+async function probeAudioConstantAndSilence(
+  OfflineCtx: typeof OfflineAudioContext,
+): Promise<{
+  silenceMaxAbs: number | null;
+  constantSignalMaxDev: number | null;
+}> {
+  let silenceMaxAbs: number | null = null;
+  try {
+    const silentCtx = new OfflineCtx(1, 256, 44100);
+    const silentBuf = await Promise.race([
+      silentCtx.startRendering(),
+      new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("Audio silence timeout")), 1500),
+      ),
+    ]);
+    const ch = silentBuf.getChannelData(0);
+    let maxAbs = 0;
+    for (let i = 0; i < ch.length; i += 1) {
+      const a = Math.abs(ch[i]);
+      if (a > maxAbs) maxAbs = a;
+    }
+    silenceMaxAbs = Number(maxAbs.toFixed(10));
+  } catch {
+    silenceMaxAbs = null;
+  }
+
+  let constantSignalMaxDev: number | null = null;
+  try {
+    const constCtx = new OfflineCtx(1, 256, 44100);
+    if (typeof constCtx.createConstantSource === "function") {
+      const src = constCtx.createConstantSource();
+      src.offset.value = 0.5;
+      src.connect(constCtx.destination);
+      src.start(0);
+      const constBuf = await Promise.race([
+        constCtx.startRendering(),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error("Audio constant timeout")), 1500),
+        ),
+      ]);
+      const ch = constBuf.getChannelData(0);
+      let maxDev = 0;
+      for (let i = 0; i < ch.length; i += 1) {
+        const d = Math.abs(ch[i] - 0.5);
+        if (d > maxDev) maxDev = d;
+      }
+      constantSignalMaxDev = Number(maxDev.toFixed(10));
+    }
+  } catch {
+    constantSignalMaxDev = null;
+  }
+
+  return { silenceMaxAbs, constantSignalMaxDev };
 }
 
 function collectHardwareAudioInfo(): {
@@ -1382,6 +1632,8 @@ async function collectAudioProbe(): Promise<AudioProbeData> {
   try {
     const run1 = await runSingleAudioRender(OfflineCtx);
     const run2 = await runSingleAudioRender(OfflineCtx);
+    const { silenceMaxAbs, constantSignalMaxDev } =
+      await probeAudioConstantAndSilence(OfflineCtx);
 
     let diffSamplesCount = 0;
     let maxSampleDiff = 0;
@@ -1397,6 +1649,7 @@ async function collectAudioProbe(): Promise<AudioProbeData> {
 
     let iframeHash: string | null = null;
     let iframeMismatch = false;
+    let iframeCompressorReduction: number | null = null;
     if (typeof document !== "undefined" && document.body) {
       let iframe: HTMLIFrameElement | null = null;
       try {
@@ -1414,7 +1667,12 @@ async function collectAudioProbe(): Promise<AudioProbeData> {
         if (IframeOfflineCtx) {
           const iframeRun = await runSingleAudioRender(IframeOfflineCtx);
           iframeHash = iframeRun.hash;
-          iframeMismatch = iframeHash !== run1.hash;
+          iframeCompressorReduction = iframeRun.compressorReduction;
+          iframeMismatch =
+            iframeHash !== run1.hash ||
+            (iframeCompressorReduction !== null &&
+              run1.compressorReduction !== null &&
+              Math.abs(iframeCompressorReduction - run1.compressorReduction) > 1e-4);
         }
       } catch {
         // ignore blocked iframe OfflineAudioContext
@@ -1439,6 +1697,11 @@ async function collectAudioProbe(): Promise<AudioProbeData> {
       analyserSilentUniqueCount,
       iframeHash,
       iframeMismatch,
+      compressorReduction1: run1.compressorReduction,
+      compressorReduction2: run2.compressorReduction,
+      iframeCompressorReduction,
+      silenceMaxAbs,
+      constantSignalMaxDev,
     };
   } catch (error) {
     return {
@@ -1459,9 +1722,48 @@ async function collectAudioProbe(): Promise<AudioProbeData> {
   }
 }
 
+const WINDOWS_VERSION_FONTS = {
+  "7": ["Cambria Math", "Lucida Console"],
+  "8": ["Aldhabi", "Gadugi", "Myanmar Text", "Nirmala UI"],
+  "8.1": ["Leelawadee UI", "Javanese Text", "Segoe UI Emoji"],
+  "10": ["HoloLens MDL2 Assets", "Segoe MDL2 Assets", "Bahnschrift", "Ink Free"],
+  "11": ["Segoe UI Variable", "Segoe Fluent Icons", "Sans Serif Collection"],
+} as const;
+
+const MACOS_VERSION_FONTS = {
+  "10.9": ["Helvetica Neue", "Geneva"],
+  "10.10": ["Kohinoor Devanagari Medium", "Luminari"],
+  "10.11": ["PingFang HK Light"],
+  "10.12": [
+    "American Typewriter Semibold",
+    "Futura Bold",
+    "SignPainter-HouseScript Semibold",
+  ],
+  "10.13-10.14": ["InaiMathi Bold"],
+  "10.15-11": ["Galvji", "MuktaMahee Regular"],
+  "12": [
+    "Noto Sans Gunjala Gondi Regular",
+    "Noto Sans Masaram Gondi Regular",
+    "Noto Serif Yezidi Regular",
+  ],
+  "13": [
+    "Apple SD Gothic Neo ExtraBold",
+    "STIX Two Math Regular",
+    "STIX Two Text Regular",
+    "Noto Sans Canadian Aboriginal Regular",
+  ],
+} as const;
+
+const DESKTOP_APP_FONTS: Record<string, string[]> = {
+  "Microsoft Outlook": ["MS Outlook"],
+  "Adobe Acrobat": ["ZWAdobeF"],
+  LibreOffice: ["Amiri", "KACSTOffice", "Liberation Mono", "Source Code Pro"],
+  OpenOffice: ["DejaVu Sans", "Gentium Book Basic", "OpenSymbol"],
+};
+
 const WINDOWS_FONTS = [
   "Segoe UI",
-  "Segoe UI Symbol",
+  "Segoe Print",
   "MS Gothic",
   "Yu Gothic",
   "Consolas",
@@ -1469,6 +1771,13 @@ const WINDOWS_FONTS = [
   "Cambria",
   "Candara",
   "Franklin Gothic Medium",
+  "Sitka Text",
+  "Sitka Small",
+  "Sitka Display",
+  ...WINDOWS_VERSION_FONTS["7"],
+  ...WINDOWS_VERSION_FONTS["8"],
+  ...WINDOWS_VERSION_FONTS["8.1"],
+  ...WINDOWS_VERSION_FONTS["10"],
 ];
 
 const MACOS_FONTS = [
@@ -1478,10 +1787,20 @@ const MACOS_FONTS = [
   "Lucida Grande",
   "Avenir Next",
   "Helvetica Neue",
-  "Apple Color Emoji",
+  "Optima",
   "Apple Symbols",
   "PingFang SC",
   "SF Pro Display",
+  "Hiragino Sans GB",
+  "Hiragino Sans",
+  "Hiragino Kaku Gothic ProN",
+  ...MACOS_VERSION_FONTS["10.10"],
+  ...MACOS_VERSION_FONTS["10.11"],
+  ...MACOS_VERSION_FONTS["10.12"],
+  ...MACOS_VERSION_FONTS["10.13-10.14"],
+  ...MACOS_VERSION_FONTS["10.15-11"],
+  ...MACOS_VERSION_FONTS["12"],
+  ...MACOS_VERSION_FONTS["13"],
 ];
 
 const LINUX_FONTS = [
@@ -1492,15 +1811,23 @@ const LINUX_FONTS = [
   "Noto Sans",
   "FreeSans",
   "Droid Sans",
+  "Arimo",
+  "Chilanka",
+  "Cousine",
+  "Jomolhari",
+  "MONO",
+  "Noto Color Emoji",
 ];
 
-const ANDROID_FONTS = ["Roboto", "Noto Color Emoji", "Droid Sans"];
-
-const WIN11_FONTS = [
-  "Segoe UI Variable",
-  "Segoe Fluent Icons",
-  "Sans Serif Collection",
+const ANDROID_FONTS = [
+  "Roboto",
+  "Noto Color Emoji",
+  "Droid Sans",
+  "Dancing Script",
+  "Droid Sans Mono",
 ];
+
+const WIN11_FONTS = [...WINDOWS_VERSION_FONTS["11"]];
 
 const FONT_CROSS_CHECK_LIST = [
   "Segoe UI",
@@ -1509,6 +1836,129 @@ const FONT_CROSS_CHECK_LIST = [
   "Apple Color Emoji",
   "Ubuntu",
   "Liberation Sans",
+];
+
+function inferFontOsVersion(fonts: string[]): string | null {
+  if (fonts.length === 0) return null;
+  const fontSet = new Set(fonts);
+
+  const winFlags: Record<string, boolean> = {
+    "11": WINDOWS_VERSION_FONTS["11"].some((f) => fontSet.has(f)),
+    "10": WINDOWS_VERSION_FONTS["10"].some((f) => fontSet.has(f)),
+    "8.1": WINDOWS_VERSION_FONTS["8.1"].some((f) => fontSet.has(f)),
+    "8": WINDOWS_VERSION_FONTS["8"].some((f) => fontSet.has(f)),
+    "7": WINDOWS_VERSION_FONTS["7"].every((f) => fontSet.has(f)),
+  };
+  const winHash = Object.keys(winFlags)
+    .sort()
+    .filter((k) => winFlags[k])
+    .join(",");
+  const winMap: Record<string, string> = {
+    "10,11,7,8,8.1": "Windows 11",
+    "10,7,8,8.1": "Windows 10",
+    "7,8,8.1": "Windows 8.1",
+    "11,7,8,8.1": "Windows 8.1",
+    "7,8": "Windows 8",
+    "10,7,8": "Windows 8",
+    "10,11,7,8": "Windows 8",
+    "7": "Windows 7",
+    "7,8.1": "Windows 7",
+    "10,7,8.1": "Windows 7",
+    "10,11,7,8.1": "Windows 7",
+  };
+  if (winMap[winHash]) return winMap[winHash];
+
+  const macFlags: Record<string, boolean> = {
+    "13": MACOS_VERSION_FONTS["13"].some((f) => fontSet.has(f)),
+    "12": MACOS_VERSION_FONTS["12"].some((f) => fontSet.has(f)),
+    "10.15-11": MACOS_VERSION_FONTS["10.15-11"].some((f) => fontSet.has(f)),
+    "10.13-10.14": MACOS_VERSION_FONTS["10.13-10.14"].some((f) => fontSet.has(f)),
+    "10.12": MACOS_VERSION_FONTS["10.12"].some((f) => fontSet.has(f)),
+    "10.11": MACOS_VERSION_FONTS["10.11"].some((f) => fontSet.has(f)),
+    "10.10": MACOS_VERSION_FONTS["10.10"].some((f) => fontSet.has(f)),
+    "10.9": MACOS_VERSION_FONTS["10.9"].every((f) => fontSet.has(f)),
+  };
+  const macHash = Object.keys(macFlags)
+    .sort()
+    .filter((k) => macFlags[k])
+    .join(",");
+  const macMap: Record<string, string> = {
+    "10.10,10.11,10.12,10.13-10.14,10.15-11,10.9,12,13": "macOS 13+",
+    "10.10,10.11,10.12,10.13-10.14,10.15-11,10.9,12": "macOS 12",
+    "10.10,10.11,10.12,10.13-10.14,10.15-11,10.9": "macOS 10.15-11",
+    "10.10,10.11,10.12,10.13-10.14,10.9": "macOS 10.13-10.14",
+    "10.10,10.11,10.12,10.9": "macOS 10.12",
+    "10.10,10.11,10.9": "macOS 10.11",
+    "10.10,10.9": "macOS 10.10",
+    "10.9": "macOS 10.9",
+  };
+  return macMap[macHash] ?? null;
+}
+
+async function collectFontFaceProbe(fontList: string[]): Promise<{
+  fontFaceLoadFonts: string[];
+  fontFaceCheckAlwaysTrue: boolean;
+}> {
+  if (typeof document === "undefined") {
+    return { fontFaceLoadFonts: [], fontFaceCheckAlwaysTrue: false };
+  }
+
+  let fontFaceCheckAlwaysTrue = false;
+  const fontsChecked: string[] = [];
+
+  try {
+    const fontsApi = document.fonts;
+    if (fontsApi && typeof fontsApi.check === "function") {
+      const randName = `__fp_nonexistent_${Math.random().toString(36).slice(2, 10)}`;
+      if (fontsApi.check(`0px "${randName}"`)) {
+        fontFaceCheckAlwaysTrue = true;
+      } else {
+        for (const font of fontList) {
+          if (fontsApi.check(`0px "${font}"`)) {
+            fontsChecked.push(font);
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore FontFaceSet.check errors
+  }
+
+  const fontsLoaded: string[] = [];
+  if (typeof FontFace !== "undefined") {
+    try {
+      const faces = fontList.map((font) => new FontFace(font, `local("${font}")`));
+      const settled = await Promise.race([
+        Promise.allSettled(faces.map((face) => face.load())),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 1500)),
+      ]);
+      if (Array.isArray(settled)) {
+        for (const item of settled) {
+          if (item.status === "fulfilled" && item.value?.family) {
+            fontsLoaded.push(item.value.family);
+          }
+        }
+      }
+    } catch {
+      // ignore FontFace.load errors
+    }
+  }
+
+  return {
+    fontFaceLoadFonts: Array.from(new Set([...fontsChecked, ...fontsLoaded])).sort(),
+    fontFaceCheckAlwaysTrue,
+  };
+}
+
+const MAC_DECORATIVE_GROUP = ["Chalkduster", "Zapfino", "Phosphate"];
+const MAC_PT_GROUP = ["PT Sans", "PT Serif", "PT Mono"];
+const LINUX_HISTORIC_NOTO_GROUP = ["Noto Sans Runic", "Noto Sans Gothic", "Noto Sans Cuneiform"];
+const LINUX_MINORITY_NOTO_GROUP = ["Noto Sans Adlam", "Noto Sans Bamum", "Noto Sans Vai"];
+const OPTIONAL_GROUP_FONTS = [
+  ...MAC_DECORATIVE_GROUP,
+  ...MAC_PT_GROUP,
+  ...LINUX_HISTORIC_NOTO_GROUP,
+  ...LINUX_MINORITY_NOTO_GROUP,
 ];
 
 async function collectFontsAndRectsProbe(): Promise<FontsRectsProbeData> {
@@ -1528,7 +1978,16 @@ async function collectFontsAndRectsProbe(): Promise<FontsRectsProbeData> {
       ...ANDROID_FONTS,
     ]),
   );
+  const allFontFaceCandidates = Array.from(
+    new Set([
+      ...allFonts,
+      ...OPTIONAL_GROUP_FONTS,
+      ...Object.values(DESKTOP_APP_FONTS).flat(),
+    ]),
+  ).sort();
+  const fontFacePromise = collectFontFaceProbe(allFontFaceCandidates);
   const canvasDetectedSet = new Set<string>();
+  const optionalCanvasDetected = new Set<string>();
 
   try {
     const canvas = document.createElement("canvas");
@@ -1566,6 +2025,16 @@ async function collectFontsAndRectsProbe(): Promise<FontsRectsProbeData> {
       checkList(MACOS_FONTS, macosFonts);
       checkList(LINUX_FONTS, linuxFonts);
       checkList(ANDROID_FONTS, androidFonts);
+
+      for (const fontName of OPTIONAL_GROUP_FONTS) {
+        for (const base of baseFamilies) {
+          ctx.font = `72px '${fontName}', ${base}`;
+          if (Math.abs(ctx.measureText(testStr).width - baseWidths[base]) > 0.01) {
+            optionalCanvasDetected.add(fontName);
+            break;
+          }
+        }
+      }
     }
   } catch {
     // ignore
@@ -1815,6 +2284,23 @@ async function collectFontsAndRectsProbe(): Promise<FontsRectsProbeData> {
     // ignore
   }
 
+  const fontFaceRes = await fontFacePromise;
+  const combinedForVersion = Array.from(
+    new Set([...fontFaceRes.fontFaceLoadFonts, ...detectedFonts]),
+  );
+  const inferredFontOsVersion = inferFontOsVersion(combinedForVersion);
+  const fontFaceSet = new Set(fontFaceRes.fontFaceLoadFonts);
+  const desktopAppFonts = Object.entries(DESKTOP_APP_FONTS)
+    .filter(([, reqFonts]) => reqFonts.every((f) => fontFaceSet.has(f)))
+    .map(([app]) => app);
+  const optionalUnion = new Set([...optionalCanvasDetected, ...fontFaceSet]);
+  const optionalFontGroups = {
+    macDecorative: MAC_DECORATIVE_GROUP.filter((f) => optionalUnion.has(f)),
+    macPt: MAC_PT_GROUP.filter((f) => optionalUnion.has(f)),
+    linuxHistoricNoto: LINUX_HISTORIC_NOTO_GROUP.filter((f) => optionalUnion.has(f)),
+    linuxMinorityNoto: LINUX_MINORITY_NOTO_GROUP.filter((f) => optionalUnion.has(f)),
+  };
+
   return {
     detectedFonts,
     windowsFonts,
@@ -1827,6 +2313,11 @@ async function collectFontsAndRectsProbe(): Promise<FontsRectsProbeData> {
       tested: domTested,
       mismatches: domMismatches,
     },
+    fontFaceLoadFonts: fontFaceRes.fontFaceLoadFonts,
+    fontFaceCheckAlwaysTrue: fontFaceRes.fontFaceCheckAlwaysTrue,
+    inferredFontOsVersion,
+    desktopAppFonts,
+    optionalFontGroups,
     totalTested: allFonts.length,
     clientRects: {
       measured,
@@ -1852,6 +2343,8 @@ async function collectVoices(): Promise<OsEnvProbeData["voices"]> {
       supported: false,
       total: 0,
       localCount: 0,
+      uriBackends: { sapi: 0, osx: 0, speechd: 0, appleCom: 0 },
+      sampleUris: [],
       sampleNames: [],
       windowsMatches: [],
       appleMatches: [],
@@ -1900,10 +2393,23 @@ async function collectVoices(): Promise<OsEnvProbeData["voices"]> {
   const windowsMatches: string[] = [];
   const appleMatches: string[] = [];
   const linuxMatches: string[] = [];
+  const uriBackends = { sapi: 0, osx: 0, speechd: 0, appleCom: 0 };
   let localCount = 0;
 
   for (const voice of list) {
     if (voice.localService) localCount += 1;
+    const uriLower = (voice.voiceURI ?? "").toLowerCase();
+    if (uriLower.startsWith("urn:moz-tts:sapi:")) {
+      uriBackends.sapi += 1;
+    } else if (uriLower.startsWith("urn:moz-tts:osx:")) {
+      uriBackends.osx += 1;
+    } else if (uriLower.startsWith("urn:moz-tts:speechd:")) {
+      uriBackends.speechd += 1;
+    }
+    if (uriLower.includes("com.apple.")) {
+      uriBackends.appleCom += 1;
+    }
+
     const id = `${voice.name} ${voice.voiceURI}`.toLowerCase();
     if (id.includes("microsoft")) {
       windowsMatches.push(voice.name);
@@ -1932,6 +2438,8 @@ async function collectVoices(): Promise<OsEnvProbeData["voices"]> {
     localCount,
     defaultVoiceName: defVoice ? defVoice.name : null,
     defaultVoiceLang: defVoice ? defVoice.lang : null,
+    uriBackends,
+    sampleUris: list.slice(0, 6).map((v) => v.voiceURI),
     sampleNames: list.slice(0, 6).map((v) => v.name),
     windowsMatches,
     appleMatches,
@@ -2295,7 +2803,7 @@ async function collectCpuCoreBenchmark(
       skippedReason: "WebWorker недоступний",
     };
   }
-  if (claimed < 8) {
+  if (claimed < 2) {
     return {
       supported: false,
       claimedCores: claimed,
@@ -2303,11 +2811,12 @@ async function collectCpuCoreBenchmark(
       singleMs: null,
       parallelMs: null,
       effectiveCores: null,
-      skippedReason: "Менше 8 заявлених ядер",
+      skippedReason: "Менше 2 заявлених ядер",
     };
   }
 
-  const workerCount = Math.min(claimed, 16);
+  const workerCount =
+    claimed <= 8 ? Math.min(16, Math.max(claimed * 2, 12)) : Math.min(claimed, 16);
   const src = `
     self.onmessage = function() {
       var t0 = performance.now();
@@ -2337,7 +2846,9 @@ async function collectCpuCoreBenchmark(
   try {
     const singleWorker = new Worker(url);
     workers.push(singleWorker);
-    const singleMs = await runOne(singleWorker);
+    const s1 = await runOne(singleWorker);
+    const s2 = await runOne(singleWorker);
+    const singleMs = Math.min(s1, s2);
     singleWorker.terminate();
     workers.length = 0;
 
@@ -2424,6 +2935,8 @@ async function collectOsEnvProbe(): Promise<OsEnvProbeData> {
       devicePixelRatio: dpr,
       availTop: typeof scr?.availTop === "number" ? scr.availTop : 0,
       availLeft: typeof scr?.availLeft === "number" ? scr.availLeft : 0,
+      screenX: typeof window.screenX === "number" ? window.screenX : 0,
+      screenY: typeof window.screenY === "number" ? window.screenY : 0,
       orientationType: scr?.orientation?.type ?? null,
       deviceWidthMatches:
         screenWidth > 0 ? matchMediaQuery(`(device-width: ${screenWidth}px)`) : null,
@@ -2463,6 +2976,74 @@ async function collectOsEnvProbe(): Promise<OsEnvProbeData> {
     cpuBenchmark,
     mediaDevices,
     cssMedia: collectCssMedia(),
+    wasmArch: collectWasmArchProbe(),
+  };
+}
+
+function collectWasmArchProbe(): OsEnvProbeData["wasmArch"] {
+  if (typeof WebAssembly === "undefined") {
+    return {
+      supported: false,
+      sqrtNegOneHex: null,
+      relaxedTruncNanHex: null,
+      relaxedMinHex: null,
+      inferredArch: "unknown",
+    };
+  }
+  const runHex = (bytes: number[], fnName: string, args: number[]): string | null => {
+    try {
+      const mod = new WebAssembly.Module(new Uint8Array(bytes));
+      const inst = new WebAssembly.Instance(mod);
+      const fn = inst.exports[fnName] as ((...a: number[]) => number) | undefined;
+      if (typeof fn !== "function") return null;
+      return (fn(...args) >>> 0).toString(16).padStart(8, "0");
+    } catch {
+      return null;
+    }
+  };
+
+  // (param f32) -> (result i32): local.get 0, f32.sqrt, i32.reinterpret_f32
+  const nanBytes = [
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60, 0x01, 0x7d,
+    0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x6e, 0x61, 0x6e, 0x00,
+    0x00, 0x0a, 0x08, 0x01, 0x06, 0x00, 0x20, 0x00, 0x91, 0xbc, 0x0b,
+  ];
+  // (param f32) -> (result i32): f32x4.splat, i32x4.relaxed_trunc_f32x4_s, i32x4.extract_lane 0
+  const simdBytes = [
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60, 0x01, 0x7d,
+    0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x08, 0x01, 0x04, 0x73, 0x69, 0x6d, 0x64,
+    0x00, 0x00, 0x0a, 0x0e, 0x01, 0x0c, 0x00, 0x20, 0x00, 0xfd, 0x13, 0xfd, 0x81, 0x02,
+    0xfd, 0x1b, 0x00, 0x0b,
+  ];
+  // (param f32 f32) -> (result i32): splats, f32x4.relaxed_min, extract_lane 0, i32.reinterpret_f32
+  const minBytes = [
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60, 0x02, 0x7d,
+    0x7d, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x08, 0x01, 0x04, 0x72, 0x6d, 0x69,
+    0x6e, 0x00, 0x00, 0x0a, 0x13, 0x01, 0x11, 0x00, 0x20, 0x00, 0xfd, 0x13, 0x20, 0x01,
+    0xfd, 0x13, 0xfd, 0x8d, 0x02, 0xfd, 0x1f, 0x00, 0xbc, 0x0b,
+  ];
+
+  const sqrtNegOneHex = runHex(nanBytes, "nan", [-1.0]);
+  const relaxedTruncNanHex = runHex(simdBytes, "simd", [Number.NaN]);
+  const relaxedMinHex = runHex(minBytes, "rmin", [Number.NaN, 1.0]);
+
+  let inferredArch: "arm" | "x86" | "unknown" = "unknown";
+  if (sqrtNegOneHex === "7fc00000") {
+    inferredArch = "arm";
+  } else if (sqrtNegOneHex === "ffc00000") {
+    inferredArch = "x86";
+  } else if (relaxedTruncNanHex === "80000000") {
+    inferredArch = "x86";
+  } else if (relaxedTruncNanHex === "00000000" && relaxedMinHex === "7fc00000") {
+    inferredArch = "arm";
+  }
+
+  return {
+    supported: true,
+    sqrtNegOneHex,
+    relaxedTruncNanHex,
+    relaxedMinHex,
+    inferredArch,
   };
 }
 
@@ -2938,6 +3519,39 @@ async function collectMediaCodecsProbe(): Promise<MediaCodecsProbeData> {
     // ignore WebCodecs errors
   }
 
+  let eme: MediaCodecsProbeData["eme"] = {
+    supported:
+      typeof navigator !== "undefined" &&
+      typeof navigator.requestMediaKeySystemAccess === "function",
+    widevine: null,
+    playready: null,
+  };
+  if (eme.supported) {
+    const testKeySystem = async (ks: string): Promise<boolean> => {
+      try {
+        await Promise.race([
+          navigator.requestMediaKeySystemAccess(ks, [
+            {
+              initDataTypes: ["cenc"],
+              videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"' }],
+            },
+          ]),
+          new Promise<never>((_, reject) =>
+            setTimeout(() => reject(new Error("eme timeout")), 1200),
+          ),
+        ]);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const [widevine, playready] = await Promise.all([
+      testKeySystem("com.widevine.alpha"),
+      testKeySystem("com.microsoft.playready.recommendation"),
+    ]);
+    eme = { supported: true, widevine, playready };
+  }
+
   const h264Codec = 'video/mp4; codecs="avc1.42E01E"';
   const aacCodec = 'audio/mp4; codecs="mp4a.40.2"';
   const vp8Codec = 'video/webm; codecs="vp8"';
@@ -2960,6 +3574,7 @@ async function collectMediaCodecsProbe(): Promise<MediaCodecsProbeData> {
     rtcHasAv1,
     rtcHasHevc,
     webcodecs,
+    eme,
   };
 }
 
@@ -3144,6 +3759,8 @@ function collectSvgMetricsProbe(): SvgMetricsProbeData {
 }
 
 const CSS_SYSTEM_COLORS = [
+  "AccentColor",
+  "AccentColorText",
   "ActiveBorder",
   "ActiveCaption",
   "ActiveText",
@@ -3173,6 +3790,8 @@ const CSS_SYSTEM_COLORS = [
   "Menu",
   "MenuText",
   "Scrollbar",
+  "SelectedItem",
+  "SelectedItemText",
   "ThreeDDarkShadow",
   "ThreeDFace",
   "ThreeDHighlight",
@@ -3183,6 +3802,16 @@ const CSS_SYSTEM_COLORS = [
   "WindowFrame",
   "WindowText",
 ];
+
+const KEY_SYSTEM_COLORS = new Set([
+  "Highlight",
+  "SelectedItem",
+  "AccentColor",
+  "ButtonFace",
+  "Canvas",
+  "ActiveText",
+  "LinkText",
+]);
 
 const CSS_SYSTEM_FONTS = [
   "caption",
@@ -3200,6 +3829,7 @@ function collectCssSystemStylesProbe(): CssSystemStylesProbeData {
       colorsCount: 0,
       colorsHash: null,
       fontsHash: null,
+      systemColors: {},
       systemFonts: {},
       inferredOsFromFonts: "unknown",
     };
@@ -3215,10 +3845,14 @@ function collectCssSystemStylesProbe(): CssSystemStylesProbeData {
     el.style.setProperty("color-scheme", "light", "important");
 
     const colorPairs: string[] = [];
+    const systemColors: Record<string, string> = {};
     for (const colorName of CSS_SYSTEM_COLORS) {
       el.style.setProperty("background-color", colorName, "important");
       const val = getComputedStyle(el).backgroundColor;
       colorPairs.push(`${colorName}:${val}`);
+      if (KEY_SYSTEM_COLORS.has(colorName)) {
+        systemColors[colorName] = val;
+      }
     }
     el.style.removeProperty("background-color");
 
@@ -3253,6 +3887,7 @@ function collectCssSystemStylesProbe(): CssSystemStylesProbeData {
       colorsCount: colorPairs.length,
       colorsHash: hashStringHex(colorPairs.join("|")),
       fontsHash: hashStringHex(JSON.stringify(systemFonts)),
+      systemColors,
       systemFonts,
       inferredOsFromFonts,
     };
@@ -3262,6 +3897,7 @@ function collectCssSystemStylesProbe(): CssSystemStylesProbeData {
       colorsCount: 0,
       colorsHash: null,
       fontsHash: null,
+      systemColors: {},
       systemFonts: {},
       inferredOsFromFonts: "unknown",
     };
@@ -3508,6 +4144,23 @@ async function collectCanvasCrossApiProbe(): Promise<CanvasCrossApiProbeData> {
     workerHash: null,
     roundtripHash: null,
     blobRoundtripHash: null,
+    iframeHash: null,
+    workerBlobRoundtripHash: null,
+  };
+  const decodeIntoHash = async (src: string): Promise<string | null> => {
+    const img = new Image();
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error("decode"));
+      img.src = src;
+    });
+    const c2 = document.createElement("canvas");
+    c2.width = 240;
+    c2.height = 60;
+    const ctx2 = c2.getContext("2d", { willReadFrequently: true });
+    if (!ctx2) return null;
+    ctx2.drawImage(img, 0, 0);
+    return fnv1aHex(ctx2.getImageData(0, 0, 240, 60).data);
   };
   try {
     const canvas = document.createElement("canvas");
@@ -3542,22 +4195,6 @@ async function collectCanvasCrossApiProbe(): Promise<CanvasCrossApiProbeData> {
       // ignore TextMetrics extras
     }
 
-    const decodeIntoHash = async (src: string): Promise<string | null> => {
-      const img = new Image();
-      await new Promise<void>((resolve, reject) => {
-        img.onload = () => resolve();
-        img.onerror = () => reject(new Error("decode"));
-        img.src = src;
-      });
-      const c2 = document.createElement("canvas");
-      c2.width = 240;
-      c2.height = 60;
-      const ctx2 = c2.getContext("2d", { willReadFrequently: true });
-      if (!ctx2) return null;
-      ctx2.drawImage(img, 0, 0);
-      return fnv1aHex(ctx2.getImageData(0, 0, 240, 60).data);
-    };
-
     result.roundtripHash = await decodeIntoHash(canvas.toDataURL("image/png"));
 
     if (typeof canvas.toBlob === "function") {
@@ -3577,6 +4214,30 @@ async function collectCanvasCrossApiProbe(): Promise<CanvasCrossApiProbeData> {
         // ignore toBlob errors
       }
     }
+
+    if (document.body) {
+      let iframe: HTMLIFrameElement | null = null;
+      try {
+        iframe = document.createElement("iframe");
+        iframe.style.cssText = "position:fixed;left:-9999px;width:0;height:0;border:0;";
+        document.body.appendChild(iframe);
+        const iDoc = iframe.contentDocument;
+        if (iDoc) {
+          const iCanvas = iDoc.createElement("canvas");
+          iCanvas.width = 240;
+          iCanvas.height = 60;
+          const iCtx = iCanvas.getContext("2d", { willReadFrequently: true });
+          if (iCtx) {
+            drawCrossApiScene(iCtx);
+            result.iframeHash = fnv1aHex(iCtx.getImageData(0, 0, 240, 60).data);
+          }
+        }
+      } catch {
+        // ignore blocked iframe canvas
+      } finally {
+        iframe?.remove();
+      }
+    }
   } catch {
     // головний шлях недоступний — порівнювати нічого
   }
@@ -3588,22 +4249,38 @@ async function collectCanvasCrossApiProbe(): Promise<CanvasCrossApiProbeData> {
   const source = `
     const drawCrossApiScene = ${drawCrossApiScene.toString()};
     const fnv1aHex = ${fnv1aHex.toString()};
-    try {
-      const c = new OffscreenCanvas(240, 60);
-      const ctx = c.getContext("2d", { willReadFrequently: true });
-      drawCrossApiScene(ctx);
-      postMessage({ hash: fnv1aHex(ctx.getImageData(0, 0, 240, 60).data) });
-    } catch (e) {
-      postMessage({ error: String(e) });
-    }`;
+    (async () => {
+      try {
+        const c = new OffscreenCanvas(240, 60);
+        const ctx = c.getContext("2d", { willReadFrequently: true });
+        drawCrossApiScene(ctx);
+        const hash = fnv1aHex(ctx.getImageData(0, 0, 240, 60).data);
+        let blobBuffer = null;
+        if (typeof c.convertToBlob === "function") {
+          try {
+            const b = await c.convertToBlob({ type: "image/png" });
+            blobBuffer = await b.arrayBuffer();
+          } catch {}
+        }
+        postMessage({ hash, blobBuffer }, blobBuffer ? [blobBuffer] : []);
+      } catch (e) {
+        postMessage({ error: String(e) });
+      }
+    })();`;
   const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
   try {
     const worker = new Worker(url);
-    const reply = await new Promise<{ hash?: string; error?: string }>((resolve) => {
+    const reply = await new Promise<{
+      hash?: string;
+      blobBuffer?: ArrayBuffer | null;
+      error?: string;
+    }>((resolve) => {
       const timer = setTimeout(() => resolve({ error: "timeout" }), 3000);
       worker.onmessage = (e: MessageEvent) => {
         clearTimeout(timer);
-        resolve(e.data as { hash?: string; error?: string });
+        resolve(
+          e.data as { hash?: string; blobBuffer?: ArrayBuffer | null; error?: string },
+        );
       };
       worker.onerror = (e) => {
         clearTimeout(timer);
@@ -3611,8 +4288,23 @@ async function collectCanvasCrossApiProbe(): Promise<CanvasCrossApiProbeData> {
       };
     });
     worker.terminate();
-    if (reply.hash) result.workerHash = reply.hash;
-    else result.workerError = reply.error ?? "немає відповіді";
+    if (reply.hash) {
+      result.workerHash = reply.hash;
+      if (reply.blobBuffer) {
+        const workerBlobUrl = URL.createObjectURL(
+          new Blob([reply.blobBuffer], { type: "image/png" }),
+        );
+        try {
+          result.workerBlobRoundtripHash = await decodeIntoHash(workerBlobUrl);
+        } catch {
+          // ignore decode error
+        } finally {
+          URL.revokeObjectURL(workerBlobUrl);
+        }
+      }
+    } else {
+      result.workerError = reply.error ?? "немає відповіді";
+    }
   } catch (e) {
     result.workerError = e instanceof Error ? e.message : "worker error";
   } finally {

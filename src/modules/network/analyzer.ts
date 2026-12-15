@@ -268,7 +268,10 @@ export function analyzeNetworkSignals(
       value: tls.hasGrease === null ? "невідомо" : tls.hasGrease ? "так" : "ні",
     },
     ...(tls.hasPqKeyExchange !== undefined && tls.hasPqKeyExchange !== null
-      ? [{ label: "PQ KeyShare (ML-KEM)", value: tls.hasPqKeyExchange ? "так" : "ні" }]
+      ? [{ label: "PQ KeyShare (ML-KEM)", value: `${tls.hasPqKeyExchange ? "так" : "ні"}${tls.hasLegacyKyber ? " (legacy 0x6399)" : ""}` }]
+      : []),
+    ...(tls.firstCipher
+      ? [{ label: "Перший TLS-шифр", value: `0x${tls.firstCipher}` }]
       : []),
     ...(tls.keyShareGroups && tls.keyShareGroups.length > 0
       ? [
@@ -550,6 +553,23 @@ export function analyzeNetworkSignals(
     }
 
     if (
+      ((claimed === "chrome" && (uaSummary.browserVersion ?? 0) >= 135) ||
+        (claimed === "firefox" && (uaSummary.browserVersion ?? 0) >= 136)) &&
+      tls.hasLegacyKyber === true
+    ) {
+      checks.push(
+        makeCheck(
+          "tls_pq_legacy_kyber",
+          "tls",
+          "inaccuracy",
+          "Застарілий PQ Kyber draft (0x6399) замість ML-KEM (0x11ec)",
+          `Заявлено ${claimed} ${uaSummary.browserVersion}, але TLS supported_groups містить старий draft 0x6399 без фінального 0x11ec (X25519MLKEM768) — ознака старого TLS-стеку/uTLS.`,
+          stackDetails,
+        ),
+      );
+    }
+
+    if (
       claimed === "chrome" &&
       (uaSummary.browserVersion ?? 0) >= 135 &&
       isLegacyChromeAlps(tls.ja4Raw)
@@ -685,11 +705,11 @@ export function analyzeNetworkSignals(
     ...(http.navHeaderOrder
       ? [{ label: "Nav Header Order", value: http.navHeaderOrder }]
       : []),
-    ...(http.navUpgradeInsecureRequests || http.navPriority || http.navSecFetchUser
+    ...(http.navUpgradeInsecureRequests || http.navPriority || http.navSecFetchUser || http.reqPriority
       ? [
           {
-            label: "Nav UIR / SecFetchUser / Priority",
-            value: `${http.navUpgradeInsecureRequests ?? "—"} / ${http.navSecFetchUser ?? "—"} / ${http.navPriority ?? "—"}`,
+            label: "Nav UIR / SecFetchUser / Priority (Req)",
+            value: `${http.navUpgradeInsecureRequests ?? "—"} / ${http.navSecFetchUser ?? "—"} / ${http.navPriority ?? "—"} (${http.reqPriority ?? "—"})`,
           },
         ]
       : []),
@@ -1094,6 +1114,29 @@ export function analyzeNetworkSignals(
     }
   }
 
+  if (
+    isKnownBrowser &&
+    connProto === "h2" &&
+    http.reqPriority
+  ) {
+    const prioLower = http.reqPriority.toLowerCase();
+    const prioMismatch =
+      (uaSummary.browser === "chrome" && /\bu=4\b/.test(prioLower)) ||
+      (uaSummary.browser === "firefox" && /\bu=1,\s*i\b/.test(prioLower));
+    if (prioMismatch) {
+      checks.push(
+        makeCheck(
+          "http2_priority_browser_mismatch",
+          "http_protocol",
+          "inaccuracy",
+          `HTTP Priority запиту (${http.reqPriority}) не відповідає ${uaSummary.browser}`,
+          `Браузер надіслав заголовок Priority="${http.reqPriority}", що характерно для ${uaSummary.browser === "chrome" ? "Firefox" : "Chrome"} при fetch()-запиті.`,
+          httpDetails,
+        ),
+      );
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // 3. TCP/IP (p0f / TTL / Window Size / MSS / MTU)
   // ---------------------------------------------------------------------------
@@ -1330,7 +1373,8 @@ export function analyzeNetworkSignals(
         : []),
       { label: "HTTP RTT (браузер, мін.)", value: httpRtt !== null ? `${httpRtt} мс` : "невідомо" },
     ];
-    const isRemoteProbe = Boolean(tlsH2Tcp.probeIp && !isPrivateOrLoopbackIp(tlsH2Tcp.probeIp));
+    const remoteIp = httpIp ?? tlsH2Tcp.probeIp;
+    const isRemoteProbe = Boolean(remoteIp && !isPrivateOrLoopbackIp(remoteIp));
     if (
       tcpRtt !== null &&
       tcpRtt > 0 &&
@@ -1930,8 +1974,22 @@ export function analyzeNetworkSignals(
     ...(webrtc.relatedAddresses && webrtc.relatedAddresses.length > 0
       ? [{ label: "raddr (ICE)", value: webrtc.relatedAddresses.join(", ") }]
       : []),
+    ...(webrtc.srflxLatencyMs != null || (webrtc.blackholeSrflxIps?.length ?? 0) > 0
+      ? [
+          {
+            label: "srflx затримка / RFC5737 тест",
+            value: `${webrtc.srflxLatencyMs ?? "—"} ms / ${webrtc.blackholeSrflxIps?.join(", ") || "чисто"}`,
+          },
+        ]
+      : []),
     ...(webrtc.iframePublicIps && webrtc.iframePublicIps.length > 0
       ? [{ label: "Iframe WebRTC IP", value: webrtc.iframePublicIps.join(", ") }]
+      : []),
+    ...(webrtc.iframeLocalIps && webrtc.iframeLocalIps.length > 0
+      ? [{ label: "Iframe Local IP", value: webrtc.iframeLocalIps.join(", ") }]
+      : []),
+    ...(webrtc.iframeSdpEngine && webrtc.iframeSdpEngine !== "unknown"
+      ? [{ label: "Iframe SDP Engine", value: webrtc.iframeSdpEngine }]
       : []),
     ...(webrtc.sdpEngine
       ? [
@@ -2074,7 +2132,7 @@ export function analyzeNetworkSignals(
         "webrtc",
         "problem",
         "WebRTC у чистому iframe дав інший результат (часткова підміна)",
-        `WebRTC в ізольованому about:blank iframe розкрив публічні IP [${(webrtc.iframePublicIps ?? []).join(", ")}], які не збігаються з головним вікном [${webrtcPublic.map((c) => c.ip).join(", ") || "заблоковано"}].`,
+        `WebRTC в ізольованому about:blank iframe розкрив інший стан: публічні [${(webrtc.iframePublicIps ?? []).join(", ") || "—"}] vs main [${webrtcPublic.map((c) => c.ip).join(", ") || "заблоковано"}], локальні [${(webrtc.iframeLocalIps ?? []).join(", ") || "—"}], SDP=${webrtc.iframeSdpEngine ?? "—"}.`,
         webrtcDetails,
       ),
     );
@@ -2111,6 +2169,35 @@ export function analyzeNetworkSignals(
         "problem",
         `WebRTC SCTP a=max-message-size (${webrtc.sdpMaxMessageSize}) належить іншому браузеру`,
         `Оголошено SCTP max-message-size=${webrtc.sdpMaxMessageSize}, що характерно для ${uaSummary.browser === "chrome" ? "Firefox (1073741823)" : "Chrome (262144)"}, а не для ${uaSummary.browser}.`,
+        webrtcDetails,
+      ),
+    );
+  }
+
+  if (webrtc.supported && Array.isArray(webrtc.blackholeSrflxIps) && webrtc.blackholeSrflxIps.length > 0) {
+    checks.push(
+      makeCheck(
+        "webrtc_synthetic_srflx",
+        "webrtc",
+        "problem",
+        "Виявлено синтетичний WebRTC srflx-кандидат без реального STUN",
+        `Збір ICE із немаршрутизованим RFC 5737 blackhole STUN (192.0.2.1:3478) усе одно видав публічний typ srflx (${webrtc.blackholeSrflxIps.join(", ")}). Це неможливо через реальну мережу — пряма інжекція WebRTC IP (напр. --fingerprint-webrtc-ip / webrtc:ipv4).`,
+        webrtcDetails,
+      ),
+    );
+  } else if (
+    webrtc.srflxLatencyMs != null &&
+    webrtc.srflxLatencyMs < 1.5 &&
+    typeof clientContext.httpRttMs === "number" &&
+    clientContext.httpRttMs >= 25
+  ) {
+    checks.push(
+      makeCheck(
+        "webrtc_srflx_instant",
+        "webrtc",
+        "inaccuracy",
+        "Миттєва поява WebRTC srflx-кандидата (< 1.5 мс)",
+        `Кандидат srflx з'явився за ${webrtc.srflxLatencyMs} мс при HTTP RTT ${clientContext.httpRttMs} мс — підозріло швидко для реального UDP STUN Binding запиту.`,
         webrtcDetails,
       ),
     );
@@ -2189,7 +2276,7 @@ export function analyzeNetworkSignals(
 /** Мінімальний розрив HTTP RTT − TCP RTT, з якого він вважається суттєвим. */
 const RTT_GAP_MIN_MS = 40;
 
-export const RULES_VERSION = "2026.12.14-6";
+export const RULES_VERSION = "2026.12.15-10";
 
 function formatOffset(minutes: number | null): string {
   if (minutes === null || !Number.isFinite(minutes)) return "?";

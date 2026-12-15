@@ -64,6 +64,7 @@ services:
       - TCP_TTL_HOP_ADJUST=${TCP_TTL_HOP_ADJUST:-1}
       # true = логувати JA4/Akamai/TCP кожного запиту "/" (налагодження еталонів).
       - PROXY_LOG_FINGERPRINTS=${PROXY_LOG_FINGERPRINTS:-false}
+      - PROXY_QUIC_PROBE=${PROXY_QUIC_PROBE:-false}
     # Потрібно для вбудованого pure-Go пасивного TCP SYN / JA4T парсера без окремого демона p0f
     cap_add:
       - NET_RAW
@@ -75,6 +76,7 @@ services:
       - ${COOLIFY_PROXY_DIR:-/data/coolify/proxy}:/coolify-proxy:ro
     ports:
       - "8443:8443"
+      - "8443:8443/udp"
 
   # Опціональний Linux VPS sidecar для пасивного TCP OS fingerprinting (p0f v3)
   p0f:

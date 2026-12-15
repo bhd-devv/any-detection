@@ -251,6 +251,9 @@ function toStoredRun(report: NetworkAnalysisReport): StoredRun {
         webglReadPixelsHash: hw.webgl.readPixelsProbe?.hash1 ?? null,
         clientRectsHash: hw.fontsAndRects.clientRects.hash ?? null,
         svgHash: hw.svgMetrics.svgHash ?? null,
+        canvasRobustQ16: hw.canvas.robustQ16Hash ?? null,
+        canvasAlphaMask: hw.canvas.alphaMaskHash ?? null,
+        webglRobustQ16: hw.webgl.readPixelsProbe?.robustQ16Hash ?? null,
       }
     : undefined;
   return {

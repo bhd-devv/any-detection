@@ -248,9 +248,9 @@ test("fonts_os_mismatch ловить macOS шрифти на Windows навіт�
     claimedOs: "windows",
     submission: makeBaseHardwareSubmission({
       fontsAndRects: {
-        detectedFonts: ["Segoe UI", "Menlo", "Apple Color Emoji"],
+        detectedFonts: ["Segoe UI", "Menlo", "Optima"],
         windowsFonts: ["Segoe UI"],
-        macosFonts: ["Menlo", "Apple Color Emoji"],
+        macosFonts: ["Menlo", "Optima"],
         linuxFonts: [],
         totalTested: 25,
         clientRects: { measured: true, hash: "11112222", repeatDiffCount: 0, repeatMaxDelta: 0, twinDiffCount: 0, twinMaxDelta: 0, sampleRect: { width: 100, height: 20 } },

@@ -90,8 +90,11 @@ func TestParseClientHelloGREASEFilterInSigAlgs(t *testing.T) {
 	if fp.SupportedGroupsHex != "11ec,001d" {
 		t.Fatalf("expected SupportedGroupsHex=11ec,001d, got %q", fp.SupportedGroupsHex)
 	}
-	if !fp.HasPQKeyExchange {
-		t.Fatal("expected HasPQKeyExchange=true for 0x11ec")
+	if !fp.HasPQKeyExchange || fp.HasLegacyKyber {
+		t.Fatalf("expected HasPQKeyExchange=true and HasLegacyKyber=false for 0x11ec, got pq=%v legacy=%v", fp.HasPQKeyExchange, fp.HasLegacyKyber)
+	}
+	if fp.FirstCipherHex != "1301" {
+		t.Fatalf("expected FirstCipherHex=1301, got %q", fp.FirstCipherHex)
 	}
 	if fp.CertCompAlgs != "2" {
 		t.Fatalf("expected CertCompAlgs=2, got %q", fp.CertCompAlgs)
@@ -146,6 +149,30 @@ func TestParseClientHelloGREASEFilterInSigAlgs(t *testing.T) {
 	}
 	if !rfp.HasPadding || !rfp.HasPQKeyShare || rfp.KeyShareGroupsHex != "11ec,001d" || rfp.KeyShareTotalLen != 1248 {
 		t.Fatalf("unexpected key_share/padding fields: %+v", rfp)
+	}
+
+	// Legacy Kyber 0x6399 without 0x11ec + ChaCha20 first cipher (0x1303)
+	var legBody []byte
+	legBody = append(legBody, 0x03, 0x03)
+	legBody = append(legBody, make([]byte, 32)...)
+	legBody = append(legBody, 0x00)
+	legBody = append(legBody, 0x00, 0x04, 0x13, 0x03, 0x13, 0x01)
+	legBody = append(legBody, 0x01, 0x00)
+	var legExts []byte
+	legExts = appendExt(legExts, 0x000a, []byte{0x00, 0x04, 0x63, 0x99, 0x00, 0x1d})
+	legExtLen := make([]byte, 2)
+	binary.BigEndian.PutUint16(legExtLen, uint16(len(legExts)))
+	legBody = append(legBody, legExtLen...)
+	legBody = append(legBody, legExts...)
+	legRec := make([]byte, 4+len(legBody))
+	legRec[0] = 0x01
+	legRec[1] = byte(len(legBody) >> 16)
+	legRec[2] = byte(len(legBody) >> 8)
+	legRec[3] = byte(len(legBody))
+	copy(legRec[4:], legBody)
+	lfp := parseClientHelloRecord(legRec)
+	if lfp == nil || !lfp.HasLegacyKyber || lfp.FirstCipherHex != "1303" {
+		t.Fatalf("expected HasLegacyKyber=true and FirstCipherHex=1303, got %+v", lfp)
 	}
 }
 

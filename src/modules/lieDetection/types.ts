@@ -17,6 +17,8 @@ export interface WorkerUaDataSnapshot {
   model: string | null;
   uaFullVersion: string | null;
   fullVersionList: Array<{ brand: string; version: string }>;
+  wow64?: boolean | null;
+  formFactors?: string[];
   allHighEntropyEmpty: boolean;
 }
 
@@ -112,6 +114,10 @@ export interface ApiIntegrityEntry {
   objectCreateToStringThrows: boolean | null;
   objectCreateToStringV8FrameOk: boolean | null;
   reflectOwnKeysValid: boolean | null;
+  newInstanceThrowsTypeError?: boolean | null;
+  classExtendsThrowsTypeError?: boolean | null;
+  nullProtoToStringThrows?: boolean | null;
+  strictArgsCallerThrows?: boolean | null;
   automationStackFrame: string | null;
   issues: string[];
 }
@@ -122,6 +128,7 @@ export interface PrototypeTamperPayload {
   behemothToStringMatch: boolean | null;
   srcdocSharesRealm: boolean | null;
   navigatorOwnProps: string[];
+  navigatorOwnSymbolsCount?: number;
   entries: ApiIntegrityEntry[];
 }
 
@@ -156,6 +163,11 @@ export interface NavigatorIdentityInfo {
   productSub: string;
   oscpu: string | null;
   buildID: string | null;
+  appVersion?: string;
+  hasNavigatorConnection?: boolean;
+  hasWebkitAppRegion?: boolean;
+  hasMozFocusRing?: boolean;
+  globalPrivacyControl?: boolean | null;
 }
 
 export interface CrossIntlInfo {

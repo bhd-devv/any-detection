@@ -292,6 +292,10 @@ function hasHardTamper(entry: ApiIntegrityEntry): boolean {
     entry.objectCreateToStringThrows === false ||
     entry.objectCreateToStringV8FrameOk === false ||
     entry.reflectOwnKeysValid === false ||
+    entry.newInstanceThrowsTypeError === false ||
+    entry.classExtendsThrowsTypeError === false ||
+    entry.nullProtoToStringThrows === false ||
+    entry.strictArgsCallerThrows === false ||
     Boolean(entry.automationStackFrame)
   );
 }
@@ -392,6 +396,32 @@ export function analyzeLieDetectionSignals(input: {
     ) {
       allRealmDiffs.push(
         `userAgentData.mobile: Main ${userAgentData.mobile} vs ${realmName} ${workerUa.mobile}`,
+      );
+    }
+    if (
+      userAgentData.wow64 !== undefined &&
+      userAgentData.wow64 !== null &&
+      workerUa.wow64 !== undefined &&
+      workerUa.wow64 !== null &&
+      userAgentData.wow64 !== workerUa.wow64
+    ) {
+      allRealmDiffs.push(
+        `userAgentData.wow64: Main ${userAgentData.wow64} vs ${realmName} ${workerUa.wow64}`,
+      );
+    }
+    const mainFfRealm = Array.isArray(userAgentData.formFactors)
+      ? userAgentData.formFactors.map((s) => s.trim().toLowerCase()).filter(Boolean).sort()
+      : [];
+    const workerFfRealm = Array.isArray(workerUa.formFactors)
+      ? workerUa.formFactors.map((s) => s.trim().toLowerCase()).filter(Boolean).sort()
+      : [];
+    if (
+      mainFfRealm.length > 0 &&
+      workerFfRealm.length > 0 &&
+      mainFfRealm.join(",") !== workerFfRealm.join(",")
+    ) {
+      allRealmDiffs.push(
+        `userAgentData.formFactors: Main [${mainFfRealm.join(",")}] vs ${realmName} [${workerFfRealm.join(",")}]`,
       );
     }
 
@@ -830,19 +860,24 @@ export function analyzeLieDetectionSignals(input: {
     );
   }
 
-  if (prototypes.navigatorOwnProps.length > 0) {
+  const navSymbolsCount = prototypes.navigatorOwnSymbolsCount ?? 0;
+  if (prototypes.navigatorOwnProps.length > 0 || navSymbolsCount > 0) {
     protoIssuesCount += 1;
     checks.push(
       makeCheck(
         "proto_navigator_own_props",
         "prototype_tamper",
         "problem",
-        "Власні властивості на екземплярі navigator",
-        `У нормі Object.getOwnPropertyNames(navigator) порожній, але виявлено власні властивості: ${prototypes.navigatorOwnProps.join(", ")}.`,
+        "Власні властивості або символи на екземплярі navigator",
+        `У нормі Object.getOwnPropertyNames(navigator) і Symbol-ключі порожні, але виявлено: props=[${prototypes.navigatorOwnProps.join(", ") || "—"}], symbols=${navSymbolsCount}.`,
         [
           {
             label: "Object.getOwnPropertyNames(navigator)",
-            value: prototypes.navigatorOwnProps.join(", "),
+            value: prototypes.navigatorOwnProps.join(", ") || "порожньо",
+          },
+          {
+            label: "Own Symbols count",
+            value: String(navSymbolsCount),
           },
         ],
       ),
@@ -1419,6 +1454,24 @@ export function analyzeLieDetectionSignals(input: {
           `navigator.buildID="${id.buildID}" (у справжньому Firefox заморожено на "20181001000000")`,
         );
       }
+      if (
+        id.appVersion &&
+        (!id.appVersion.startsWith("5.0 (") ||
+          /Chrome\/|AppleWebKit\//i.test(id.appVersion))
+      ) {
+        idMismatches.push(
+          `appVersion="${id.appVersion}" (у Firefox очікується короткий "5.0 (...)")`,
+        );
+      }
+    }
+
+    if (
+      uaSummary.browser === "chrome" &&
+      id.appVersion &&
+      jsUa.startsWith("Mozilla/") &&
+      id.appVersion !== jsUa.slice("Mozilla/".length)
+    ) {
+      idMismatches.push("navigator.appVersion не збігається з navigator.userAgent");
     }
 
     if (idMismatches.length > 0) {
@@ -1434,10 +1487,61 @@ export function analyzeLieDetectionSignals(input: {
             { label: "platform / vendor", value: `${id.platform || "—"} / "${id.vendor}"` },
             { label: "productSub", value: id.productSub || "—" },
             { label: "oscpu / buildID", value: `${id.oscpu ?? "—"} / ${id.buildID ?? "—"}` },
+            ...(id.appVersion ? [{ label: "appVersion", value: id.appVersion }] : []),
           ],
         ),
       );
     }
+
+    const engineApiIssues: string[] = [];
+    if (uaSummary.browser === "firefox" && uaSummary.os !== "android") {
+      if (id.hasNavigatorConnection === true) {
+        engineApiIssues.push("navigator.connection присутній під Firefox");
+      }
+      if (id.hasWebkitAppRegion === true) {
+        engineApiIssues.push("CSS -webkit-app-region підтримується під Firefox");
+      }
+      if (id.hasMozFocusRing === false) {
+        engineApiIssues.push("CSS selector(:-moz-focusring) не підтримується під Firefox");
+      }
+    } else if (uaSummary.browser === "chrome" && id.hasMozFocusRing === true) {
+      engineApiIssues.push("CSS selector(:-moz-focusring) підтримується під Chrome");
+    }
+    if (engineApiIssues.length > 0) {
+      checks.push(
+        makeCheck(
+          "engine_css_api_mismatch",
+          "headers_js_api",
+          "problem",
+          `CSS/JS матриця рушія суперечить ${uaSummary.browser === "firefox" ? "Firefox (Gecko)" : "Chrome (Blink)"}`,
+          `${engineApiIssues.join("; ")}. Ознака підміни User-Agent поверх іншого рушія браузера.`,
+          [
+            { label: "navigator.connection", value: String(id.hasNavigatorConnection ?? "—") },
+            { label: "CSS -webkit-app-region", value: String(id.hasWebkitAppRegion ?? "—") },
+            { label: "CSS :-moz-focusring", value: String(id.hasMozFocusRing ?? "—") },
+          ],
+        ),
+      );
+    }
+  }
+
+  // Global Privacy Control (Sec-GPC HTTP header vs navigator.globalPrivacyControl JS API)
+  const httpSecGpc = httpHeaders.get("sec-gpc")?.trim() ?? null;
+  const jsGpc = submission.navigatorIdentity?.globalPrivacyControl ?? null;
+  if ((jsGpc === true && httpSecGpc !== "1") || (httpSecGpc === "1" && jsGpc === false)) {
+    checks.push(
+      makeCheck(
+        "headers_gpc_mismatch",
+        "headers_js_api",
+        "problem",
+        "Розбіжність Global Privacy Control між HTTP Sec-GPC та navigator.globalPrivacyControl",
+        `navigator.globalPrivacyControl=${String(jsGpc)}, тоді як HTTP-заголовок Sec-GPC=${httpSecGpc ?? "не надіслано"}. У штатному браузері JS-прапорець і заголовок Sec-GPC: 1 завжди синхронізовані — ознака підміни налаштування лише на рівні JS або pref без мережевого заголовка.`,
+        [
+          { label: "navigator.globalPrivacyControl", value: String(jsGpc) },
+          { label: "HTTP Sec-GPC", value: httpSecGpc ?? "не надіслано" },
+        ],
+      ),
+    );
   }
 
   // Cross-Intl API locale consistency

@@ -33,6 +33,7 @@ export interface IpcFloodingData {
 
 export interface CdpProbeData {
   runtimeEnableDetected: boolean;
+  workerRuntimeEnableDetected?: boolean;
   errorStackGetterTriggered: boolean;
   prepareStackTraceTriggered: boolean;
   prepareStackTraceSkipped: boolean;
@@ -117,10 +118,24 @@ export interface HeadlessEnvProbeData {
     loadTimesNative?: boolean | null;
     /** Кількість ключів у loadTimes() (у Chrome 13). */
     loadTimesKeysCount?: number | null;
+    loadTimesConnectionInfo?: string | null;
+    loadTimesRequestTimeDeltaMs?: number | null;
     /** csi().startE − performance.timeOrigin, мс (у Chrome ≈ 0). */
     csiStartDeltaMs?: number | null;
     csiPageT?: number | null;
     appIsInstalled?: boolean | null;
+  };
+  creepHeuristics?: {
+    detachedSrcdocContentWindow: boolean;
+    highChromeKeyIndex: boolean;
+    badChromeRuntime: boolean;
+    uaDataPlatformBlank: boolean;
+    noTaskbar: boolean;
+    vvpMatchesScreen: boolean;
+    noWebShare: boolean;
+    prefersLightColor: boolean;
+    hasHeadlessAppVersion: boolean;
+    pluginLies: string[];
   };
 }
 
@@ -148,6 +163,7 @@ export interface BehaviorProbeData {
   coordLeakCount: number;
   clickCoordLeak: boolean;
   clickWithoutMouseMove: boolean;
+  clickWithoutPointerDown?: boolean;
   clickStackLeaks: string[];
   clickBareStackFiles: string[];
   clickDocumentHasFocus?: boolean | null;
@@ -174,6 +190,7 @@ export interface BehaviorProbeData {
     pointerDownZeroButtonsCount?: number;
     /** Довірені pointerdown із pointerType === "". */
     pointerDownEmptyTypeCount?: number;
+    mozInputSourceZeroCount?: number;
     maxEventTimeDriftMs?: number | null;
   };
   touchEventsCount: number;

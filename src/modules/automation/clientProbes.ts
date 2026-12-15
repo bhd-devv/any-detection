@@ -21,6 +21,7 @@ interface NavigatorWithAutomationExtras extends Navigator {
     mobile?: boolean;
     platform?: string;
     getHighEntropyValues?: (hints: string[]) => Promise<{
+      platform?: string;
       fullVersionList?: Array<{ brand: string; version: string }>;
     }>;
   };
@@ -479,7 +480,82 @@ function collectIpcFloodingProtection(): IpcFloodingData {
   };
 }
 
-function collectCdpProbe(): CdpProbeData {
+async function collectWorkerCdpTrap(): Promise<boolean> {
+  if (
+    typeof Worker === "undefined" ||
+    typeof Blob === "undefined" ||
+    typeof URL === "undefined" ||
+    typeof URL.createObjectURL !== "function"
+  ) {
+    return false;
+  }
+  const source = `
+    let triggered = false;
+    try {
+      const err = new Error("");
+      Object.defineProperty(err, "stack", {
+        configurable: true,
+        get() { triggered = true; return ""; }
+      });
+      console.debug(err);
+    } catch {}
+    try {
+      const desc = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+      if (!desc || desc.configurable) {
+        const orig = Error.prepareStackTrace;
+        let probeErr = null;
+        Object.defineProperty(Error, "prepareStackTrace", {
+          configurable: true,
+          writable: true,
+          value: (e, frames) => {
+            if (e === probeErr) triggered = true;
+            return orig ? orig(e, frames) : String(e);
+          }
+        });
+        try {
+          probeErr = new Error("worker_cdp");
+          console.debug(probeErr);
+        } finally {
+          if (desc) Object.defineProperty(Error, "prepareStackTrace", desc);
+          else delete Error.prepareStackTrace;
+        }
+      }
+    } catch {}
+    try {
+      let nameCount = 0;
+      const isChrom = typeof navigator !== "undefined" && Boolean(navigator.userAgentData || /Chrome\\//.test(navigator.userAgent));
+      class WorkerProbeErr extends Error {
+        get name() { nameCount += 1; return "WorkerProbeErr"; }
+      }
+      console.debug(new WorkerProbeErr("w"));
+      if (isChrom && nameCount > 1) triggered = true;
+    } catch {}
+    postMessage({ triggered });
+  `;
+  const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+  try {
+    const worker = new Worker(url);
+    const triggered = await new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => resolve(false), 1200);
+      worker.onmessage = (e: MessageEvent) => {
+        clearTimeout(timer);
+        resolve(Boolean((e.data as { triggered?: boolean } | null)?.triggered));
+      };
+      worker.onerror = () => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+    });
+    worker.terminate();
+    return triggered;
+  } catch {
+    return false;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function collectCdpProbe(): Promise<CdpProbeData> {
   const isChromium =
     typeof navigator !== "undefined" &&
     (navigator as NavigatorWithAutomationExtras).userAgentData !== undefined;
@@ -588,9 +664,11 @@ function collectCdpProbe(): CdpProbeData {
   const documentInterception = collectDocumentInterception();
   const ipcFlooding = collectIpcFloodingProtection();
   const navTiming = collectNavigationTimingCoherence();
+  const workerRuntimeEnableDetected = await collectWorkerCdpTrap();
 
   return {
     runtimeEnableDetected,
+    workerRuntimeEnableDetected,
     errorStackGetterTriggered,
     prepareStackTraceTriggered,
     prepareStackTraceSkipped,
@@ -603,6 +681,63 @@ function collectCdpProbe(): CdpProbeData {
     ipcFlooding,
     navTiming,
   };
+}
+
+function collectPluginLies(): string[] {
+  if (typeof navigator === "undefined" || !navigator.plugins || !navigator.mimeTypes) {
+    return [];
+  }
+  const lies: string[] = [];
+  try {
+    const pluginsList = Array.from(navigator.plugins);
+    if (pluginsList.length === 0) return [];
+
+    const pluginsOwnPropNames = new Set(
+      Object.getOwnPropertyNames(navigator.plugins).filter((name) =>
+        Number.isNaN(Number(name)),
+      ),
+    );
+    const mimeTypesOwnPropNames = new Set(
+      Object.getOwnPropertyNames(navigator.mimeTypes).filter((name) =>
+        Number.isNaN(Number(name)),
+      ),
+    );
+    const mimeTypesList = Array.from(navigator.mimeTypes);
+
+    for (const mime of mimeTypesList) {
+      const enabledName = mime?.enabledPlugin?.name;
+      if (enabledName && !pluginsOwnPropNames.has(enabledName)) {
+        lies.push("orphaned_mimetype_plugin");
+      }
+    }
+
+    for (const plugin of pluginsList) {
+      try {
+        const firstMime = plugin[0];
+        const validMimeProto =
+          firstMime && Object.getPrototypeOf(firstMime)?.constructor?.name === "MimeType";
+        if (!validMimeProto) {
+          lies.push("missing_mimetype");
+        }
+      } catch {
+        lies.push("missing_mimetype");
+      }
+
+      try {
+        const pluginMimes = Object.values(plugin) as MimeType[];
+        for (const m of pluginMimes) {
+          if (m?.type && !mimeTypesOwnPropNames.has(m.type)) {
+            lies.push("invalid_mimetype");
+          }
+        }
+      } catch {
+        lies.push("invalid_mimetype");
+      }
+    }
+  } catch {
+    return ["plugin_inspection_error"];
+  }
+  return Array.from(new Set(lies));
 }
 
 async function collectHeadlessEnvProbe(): Promise<HeadlessEnvProbeData> {
@@ -619,14 +754,18 @@ async function collectHeadlessEnvProbe(): Promise<HeadlessEnvProbeData> {
     : [];
 
   let fullBrands: string[] = [];
+  let highPlatform: string | null = null;
   if (uaData && typeof uaData.getHighEntropyValues === "function") {
     try {
       const high = await Promise.race([
-        uaData.getHighEntropyValues(["fullVersionList"]),
+        uaData.getHighEntropyValues(["fullVersionList", "platform"]),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), 1000)),
       ]);
       if (high && Array.isArray(high.fullVersionList)) {
         fullBrands = high.fullVersionList.map((b) => String(b.brand));
+      }
+      if (high && typeof high.platform === "string") {
+        highPlatform = high.platform;
       }
     } catch {
       fullBrands = [];
@@ -814,10 +953,26 @@ async function collectHeadlessEnvProbe(): Promise<HeadlessEnvProbeData> {
         }
       }
       let loadTimesKeysCount: number | null = null;
+      let loadTimesConnectionInfo: string | null = null;
+      let loadTimesRequestTimeDeltaMs: number | null = null;
       if (typeof wc.loadTimes === "function") {
         try {
           const lt = (wc.loadTimes as () => Record<string, unknown>).call(wc);
           loadTimesKeysCount = lt && typeof lt === "object" ? Object.keys(lt).length : 0;
+          if (lt && typeof lt === "object") {
+            if (typeof lt.connectionInfo === "string") {
+              loadTimesConnectionInfo = lt.connectionInfo;
+            }
+            if (
+              typeof lt.requestTime === "number" &&
+              Number.isFinite(lt.requestTime) &&
+              typeof performance !== "undefined"
+            ) {
+              loadTimesRequestTimeDeltaMs = Math.round(
+                (lt.requestTime - performance.timeOrigin / 1000) * 1000,
+              );
+            }
+          }
         } catch {
           loadTimesKeysCount = null;
         }
@@ -835,6 +990,8 @@ async function collectHeadlessEnvProbe(): Promise<HeadlessEnvProbeData> {
         keys: Object.getOwnPropertyNames(wc).slice(0, 16),
         loadTimesNative: isNativeFn(wc.loadTimes),
         loadTimesKeysCount,
+        loadTimesConnectionInfo,
+        loadTimesRequestTimeDeltaMs,
         csiStartDeltaMs,
         csiPageT,
         appIsInstalled,
@@ -912,6 +1069,85 @@ async function collectHeadlessEnvProbe(): Promise<HeadlessEnvProbeData> {
     userAgentDataBrands: baseBrands,
     userAgentDataFullBrands: fullBrands,
     windowChromeShape,
+    creepHeuristics: {
+      detachedSrcdocContentWindow: (() => {
+        if (typeof document === "undefined") return false;
+        try {
+          const iframe = document.createElement("iframe");
+          iframe.srcdoc = "__fp_detached_srcdoc_probe__";
+          return Boolean(iframe.contentWindow);
+        } catch {
+          return true;
+        }
+      })(),
+      highChromeKeyIndex: (() => {
+        if (!isChromium || !hasWindowChrome || typeof window === "undefined") {
+          return false;
+        }
+        try {
+          return (
+            Object.keys(window).slice(-50).includes("chrome") &&
+            Object.getOwnPropertyNames(window).slice(-50).includes("chrome")
+          );
+        } catch {
+          return false;
+        }
+      })(),
+      badChromeRuntime: (() => {
+        if (typeof window === "undefined") return false;
+        try {
+          const wc = (window as unknown as {
+            chrome?: { runtime?: Record<string, unknown> };
+          }).chrome;
+          const rt = wc?.runtime;
+          if (!rt || typeof rt !== "object") return false;
+          for (const methodName of ["sendMessage", "connect"] as const) {
+            const fn = rt[methodName];
+            if (typeof fn === "function") {
+              if ("prototype" in fn) return true;
+              try {
+                void new (fn as new () => unknown)();
+                return true;
+              } catch (err) {
+                if (!(err instanceof TypeError)) return true;
+              }
+            }
+          }
+          return false;
+        } catch {
+          return false;
+        }
+      })(),
+      uaDataPlatformBlank: Boolean(
+        uaData && (uaData.platform === "" || highPlatform === ""),
+      ),
+      noTaskbar:
+        screenHeight > 0 &&
+        screenWidth > 0 &&
+        typeof window !== "undefined" &&
+        window.screen?.availHeight === screenHeight &&
+        window.screen?.availWidth === screenWidth,
+      vvpMatchesScreen:
+        typeof window !== "undefined" &&
+        screenWidth > 0 &&
+        screenHeight > 0 &&
+        ((window.innerWidth === screenWidth && window.outerHeight === screenHeight) ||
+          (Boolean(window.visualViewport) &&
+            window.visualViewport!.width === screenWidth &&
+            window.visualViewport!.height === screenHeight)),
+      noWebShare:
+        isChromium &&
+        typeof navigator !== "undefined" &&
+        (!("share" in navigator) || !("canShare" in navigator)),
+      prefersLightColor:
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-color-scheme: light)").matches,
+      hasHeadlessAppVersion: /HeadlessChrome/i.test(
+        typeof nav.appVersion === "string" ? nav.appVersion : "",
+      ),
+      pluginLies: collectPluginLies(),
+    },
   };
 }
 
@@ -1102,8 +1338,8 @@ export async function runAutomationProbes(
   onStage?.("Перевірка WebDriver, CDP (Runtime.enable), Headless, Permissions та біометрії...");
 
   const webdriver = collectWebDriverArtifacts();
-  const cdp = collectCdpProbe();
-  const [headlessEnv, permissions] = await Promise.all([
+  const [cdp, headlessEnv, permissions] = await Promise.all([
+    collectCdpProbe(),
     collectHeadlessEnvProbe(),
     collectPermissionsProbe(),
   ]);

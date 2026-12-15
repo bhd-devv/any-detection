@@ -165,6 +165,7 @@ async function gatherWebRtcIpsFromCtor(
   relatedAddresses: Set<string>;
   candidates: Map<string, NonNullable<WebRtcProbeResult["candidates"]>[number]>;
   gatheringStatus: NonNullable<WebRtcProbeResult["gatheringStatus"]>;
+  srflxLatencyMs: number | null;
   sdpEngine: "chrome" | "firefox" | "unknown";
   sdpOrigin: string | null;
   sdpHasMsidSemanticWms: boolean | null;
@@ -182,6 +183,8 @@ async function gatherWebRtcIpsFromCtor(
   const relatedAddresses = new Set<string>();
   const candidates = new Map<string, NonNullable<WebRtcProbeResult["candidates"]>[number]>();
   let gatheringStatus: NonNullable<WebRtcProbeResult["gatheringStatus"]> = "timeout";
+  let srflxLatencyMs: number | null = null;
+  let offerSetAt: number | null = null;
   let sdpEngine: "chrome" | "firefox" | "unknown" = "unknown";
   let sdpOrigin: string | null = null;
   let sdpHasMsidSemanticWms: boolean | null = null;
@@ -234,6 +237,9 @@ async function gatherWebRtcIpsFromCtor(
 
         const { ipOrHost, type, protocol, relatedAddress } = parseCandidateLine(candStr);
         if (type) candidateTypes.add(type);
+        if (type === "srflx" && srflxLatencyMs === null && offerSetAt !== null) {
+          srflxLatencyMs = Number(Math.max(0, performance.now() - offerSetAt).toFixed(2));
+        }
 
         if (relatedAddress && relatedAddress !== "0.0.0.0" && relatedAddress !== "::") {
           const canonRel = canonicalizeIp(relatedAddress);
@@ -290,6 +296,7 @@ async function gatherWebRtcIpsFromCtor(
           sdpIcePwdLen = sdpInfo.sdpIcePwdLen;
           sdpHasExtmapAllowMixed = sdpInfo.sdpHasExtmapAllowMixed;
           sdpMaxMessageSize = sdpInfo.sdpMaxMessageSize;
+          offerSetAt = performance.now();
           return pc?.setLocalDescription(offer);
         })
         .catch((err: unknown) => {
@@ -315,6 +322,7 @@ async function gatherWebRtcIpsFromCtor(
     relatedAddresses,
     candidates,
     gatheringStatus,
+    srflxLatencyMs,
     sdpEngine,
     sdpOrigin,
     sdpHasMsidSemanticWms,
@@ -327,11 +335,72 @@ async function gatherWebRtcIpsFromCtor(
   };
 }
 
+async function probeBlackholeStunSrflx(
+  RtcCtor: typeof RTCPeerConnection,
+  timeoutMs: number,
+): Promise<string[]> {
+  let pc: RTCPeerConnection | null = null;
+  const syntheticIps = new Set<string>();
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    // RFC 5737 TEST-NET-1 unroutable address: a real network stack never receives
+    // a STUN Binding Response, so any `typ srflx` candidate must be locally fabricated.
+    pc = new RtcCtor({
+      iceServers: [{ urls: "stun:192.0.2.1:3478" }],
+    });
+    pc.createDataChannel("t");
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve();
+      };
+      timer = setTimeout(finish, timeoutMs);
+      if (!pc) {
+        finish();
+        return;
+      }
+      pc.onicecandidate = (event) => {
+        if (!event.candidate) {
+          finish();
+          return;
+        }
+        const candStr = event.candidate.candidate;
+        if (!candStr) return;
+        const { ipOrHost, type } = parseCandidateLine(candStr);
+        if (type === "srflx" && ipOrHost) {
+          const canon = canonicalizeIp(ipOrHost);
+          if (canon && !isPrivateOrLoopbackIp(canon.ip)) {
+            syntheticIps.add(canon.ip);
+          }
+        }
+      };
+      pc.createOffer()
+        .then((offer) => pc?.setLocalDescription(offer))
+        .catch(() => finish());
+    });
+  } catch {
+    // ignore
+  } finally {
+    if (timer) clearTimeout(timer);
+    try {
+      pc?.close();
+    } catch {
+      // ignore
+    }
+  }
+  return Array.from(syntheticIps);
+}
+
 async function runIframeWebRtcProbe(): Promise<{
   iframePublicIps: string[];
+  iframeLocalIps: string[];
+  iframeSdpEngine: "chrome" | "firefox" | "unknown";
 }> {
   if (typeof document === "undefined" || !document.body) {
-    return { iframePublicIps: [] };
+    return { iframePublicIps: [], iframeLocalIps: [], iframeSdpEngine: "unknown" };
   }
   const iframe = document.createElement("iframe");
   iframe.style.display = "none";
@@ -344,12 +413,16 @@ async function runIframeWebRtcProbe(): Promise<{
       | (Window & { RTCPeerConnection?: typeof RTCPeerConnection })
       | null;
     if (!frameWin || typeof frameWin.RTCPeerConnection !== "function") {
-      return { iframePublicIps: [] };
+      return { iframePublicIps: [], iframeLocalIps: [], iframeSdpEngine: "unknown" };
     }
     const res = await gatherWebRtcIpsFromCtor(frameWin.RTCPeerConnection, 2500);
-    return { iframePublicIps: Array.from(res.publicIps) };
+    return {
+      iframePublicIps: Array.from(res.publicIps),
+      iframeLocalIps: Array.from(res.localIps),
+      iframeSdpEngine: res.sdpEngine,
+    };
   } catch {
-    return { iframePublicIps: [] };
+    return { iframePublicIps: [], iframeLocalIps: [], iframeSdpEngine: "unknown" };
   } finally {
     try {
       iframe.remove();
@@ -373,13 +446,16 @@ async function runWebRtcProbe(): Promise<WebRtcProbeResult> {
   }
 
   try {
-    const [mainRes, iframeRes] = await Promise.all([
+    const [mainRes, iframeRes, blackholeSrflxIps] = await Promise.all([
       gatherWebRtcIpsFromCtor(RTCPeerConnection, 3500),
       runIframeWebRtcProbe(),
+      probeBlackholeStunSrflx(RTCPeerConnection, 900),
     ]);
 
     const mainPublicSet = mainRes.publicIps;
     const iframePublicIps = iframeRes.iframePublicIps;
+    const iframeLocalIps = iframeRes.iframeLocalIps;
+    const iframeSdpEngine = iframeRes.iframeSdpEngine;
     let iframeMismatch = false;
     if (iframePublicIps.length > 0) {
       if (mainPublicSet.size === 0) {
@@ -399,6 +475,22 @@ async function runWebRtcProbe(): Promise<WebRtcProbeResult> {
         }
       }
     }
+    if (
+      !iframeMismatch &&
+      iframeLocalIps.length > 0 &&
+      mainRes.localIps.size === 0 &&
+      mainRes.mdnsHosts.size > 0
+    ) {
+      iframeMismatch = true;
+    }
+    if (
+      !iframeMismatch &&
+      iframeSdpEngine !== "unknown" &&
+      mainRes.sdpEngine !== "unknown" &&
+      iframeSdpEngine !== mainRes.sdpEngine
+    ) {
+      iframeMismatch = true;
+    }
 
     const totalCandidates =
       mainRes.publicIps.size +
@@ -415,9 +507,13 @@ async function runWebRtcProbe(): Promise<WebRtcProbeResult> {
       candidateTypes: Array.from(mainRes.candidateTypes),
       relatedAddresses: Array.from(mainRes.relatedAddresses),
       iframePublicIps,
+      iframeLocalIps,
+      iframeSdpEngine,
       iframeMismatch,
       candidates: Array.from(mainRes.candidates.values()).slice(0, 32),
       gatheringStatus: mainRes.gatheringStatus,
+      blackholeSrflxIps,
+      srflxLatencyMs: mainRes.srflxLatencyMs,
       sdpEngine: mainRes.sdpEngine,
       sdpOrigin: mainRes.sdpOrigin,
       sdpHasMsidSemanticWms: mainRes.sdpHasMsidSemanticWms,

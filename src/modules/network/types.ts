@@ -94,6 +94,8 @@ export interface NormalizedTlsH2Tcp {
     certCompression?: string[] | null;
     hasEch?: boolean | null;
     hasPqKeyExchange?: boolean | null;
+    hasLegacyKyber?: boolean | null;
+    firstCipher?: string | null;
     keyShareGroups?: string[] | null;
     keyShareLen?: number | null;
     hasPqKeyShare?: boolean | null;
@@ -134,6 +136,7 @@ export interface NormalizedTlsH2Tcp {
     navSecFetchUser?: string | null;
     navUpgradeInsecureRequests?: string | null;
     navPriority?: string | null;
+    reqPriority?: string | null;
   };
   quic?: {
     version: string | null;
@@ -188,10 +191,16 @@ export interface WebRtcProbeResult {
   relatedAddresses?: string[];
   /** Публічні IP, зібрані через WebRTC всередині чистого iframe. */
   iframePublicIps?: string[];
-  /** true, якщо WebRTC у iframe розкрив інший IP або обійшов блокування у main. */
+  /** Локальні LAN IP, зібрані через WebRTC всередині чистого iframe. */
+  iframeLocalIps?: string[];
+  /** Рушій SDP всередині чистого iframe. */
+  iframeSdpEngine?: "chrome" | "firefox" | "unknown";
+  /** true, якщо WebRTC у iframe розкрив інший IP/локальну адресу/SDP або обійшов блокування у main. */
   iframeMismatch?: boolean;
   /** complete — збір ICE завершено; timeout — вийшов час; offer_error — помилка createOffer. */
   gatheringStatus?: "complete" | "timeout" | "offer_error";
+  blackholeSrflxIps?: string[];
+  srflxLatencyMs?: number | null;
   sdpEngine?: "chrome" | "firefox" | "unknown";
   sdpOrigin?: string | null;
   sdpHasMsidSemanticWms?: boolean | null;
@@ -277,8 +286,11 @@ export interface PreviousFingerprintSnapshot {
   canvasHash: string | null;
   audioHash: string | null;
   webglReadPixelsHash: string | null;
-  clientRectsHash: string | null;
-  svgHash: string | null;
+  clientRectsHash?: string | null;
+  svgHash?: string | null;
+  canvasRobustQ16?: string | null;
+  canvasAlphaMask?: string | null;
+  webglRobustQ16?: string | null;
 }
 
 export interface ClientContext {

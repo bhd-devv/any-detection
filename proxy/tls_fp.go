@@ -29,6 +29,8 @@ type TLSFingerprint struct {
 	CertCompAlgs       string
 	HasECH             bool
 	HasPQKeyExchange   bool
+	HasLegacyKyber     bool
+	FirstCipherHex     string
 	KeyShareGroupsHex  string
 	KeyShareTotalLen   int
 	HasPQKeyShare      bool
@@ -209,6 +211,8 @@ func parseClientHelloRecord(data []byte) *TLSFingerprint {
 	hasSNI := false
 	hasECH := false
 	hasPQKeyExchange := false
+	hasLegacyKyber := false
+	hasX25519MLKEM768 := false
 	hasPQKeyShare := false
 	hasPadding := false
 	keyShareTotalLen := 0
@@ -256,6 +260,11 @@ func parseClientHelloRecord(data []byte) *TLSFingerprint {
 								curves = append(curves, g)
 								if g == 0x11ec || g == 0x6399 {
 									hasPQKeyExchange = true
+								}
+								if g == 0x11ec {
+									hasX25519MLKEM768 = true
+								} else if g == 0x6399 {
+									hasLegacyKyber = true
 								}
 							}
 						}
@@ -466,6 +475,11 @@ func parseClientHelloRecord(data []byte) *TLSFingerprint {
 		pskModesHexParts = append(pskModesHexParts, fmt.Sprintf("%02x", m))
 	}
 
+	firstCipherHex := ""
+	if len(ciphers) > 0 {
+		firstCipherHex = fmt.Sprintf("%04x", ciphers[0])
+	}
+
 	return &TLSFingerprint{
 		JA3:                ja3Hash,
 		JA3Text:            ja3Text,
@@ -481,6 +495,8 @@ func parseClientHelloRecord(data []byte) *TLSFingerprint {
 		CertCompAlgs:       joinUint16Dec(certCompAlgs, ","),
 		HasECH:             hasECH,
 		HasPQKeyExchange:   hasPQKeyExchange,
+		HasLegacyKyber:     hasLegacyKyber && !hasX25519MLKEM768,
+		FirstCipherHex:     firstCipherHex,
 		KeyShareGroupsHex:  strings.Join(ksGroupsHex, ","),
 		KeyShareTotalLen:   keyShareTotalLen,
 		HasPQKeyShare:      hasPQKeyShare,

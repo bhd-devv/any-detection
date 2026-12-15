@@ -231,6 +231,8 @@ function collectSnapshot(done) {
       model: null,
       uaFullVersion: null,
       fullVersionList: [],
+      wow64: null,
+      formFactors: [],
       allHighEntropyEmpty: false,
     };
 
@@ -256,6 +258,8 @@ function collectSnapshot(done) {
           "model",
           "platformVersion",
           "fullVersionList",
+          "wow64",
+          "formFactors",
         ])
         .then(function (high) {
           if (high && typeof high === "object") {
@@ -270,6 +274,10 @@ function collectSnapshot(done) {
             uaSnap.uaFullVersion =
               typeof high.uaFullVersion === "string" ? high.uaFullVersion : null;
             uaSnap.fullVersionList = mapBrands(high.fullVersionList);
+            uaSnap.wow64 = typeof high.wow64 === "boolean" ? high.wow64 : null;
+            uaSnap.formFactors = Array.isArray(high.formFactors)
+              ? high.formFactors.map(String)
+              : [];
             uaSnap.allHighEntropyEmpty =
               uaSnap.architecture === "" &&
               uaSnap.model === "" &&
