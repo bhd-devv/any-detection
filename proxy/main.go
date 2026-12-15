@@ -361,6 +361,32 @@ func (cs *connServer) closeH2Conns() {
 	}
 }
 
+// isDocumentNavigation повертає true лише для реального навігаційного
+// GET-запиту документа (відсіює клієнтські Next.js RSC / prefetch / fetch-запити
+// на "/", які йдуть із Accept: */* та без Upgrade-Insecure-Requests).
+func isDocumentNavigation(r *http.Request) bool {
+	if r.Method != http.MethodGet {
+		return false
+	}
+	if r.Header.Get("Rsc") != "" ||
+		r.Header.Get("Next-Router-State-Tree") != "" ||
+		r.Header.Get("Next-Router-Prefetch") != "" ||
+		r.Header.Get("Next-Router-Segment-Prefetch") != "" ||
+		r.URL.Query().Has("_rsc") {
+		return false
+	}
+	if mode := strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")); mode != "" {
+		if !strings.EqualFold(mode, "navigate") {
+			return false
+		}
+		if dest := strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")); dest != "" {
+			return strings.EqualFold(dest, "document") || strings.EqualFold(dest, "iframe")
+		}
+		return true
+	}
+	return r.URL.Path == "/"
+}
+
 // fingerprintHandler прив'язує HTTP-відбиток (JA4H, порядок заголовків) до
 // конкретного запиту/потоку, а не до з'єднання.
 func fingerprintHandler(next http.Handler, navs *navCache, quicPort string) http.Handler {
@@ -371,8 +397,7 @@ func fingerprintHandler(next http.Handler, navs *navCache, quicPort string) http
 			if reqFP != nil {
 				r = r.WithContext(context.WithValue(r.Context(), reqCtxKey{}, reqFP))
 			}
-			isNav := r.Method == http.MethodGet &&
-				(r.URL.Path == "/" || strings.EqualFold(r.Header.Get("Sec-Fetch-Mode"), "navigate"))
+			isNav := isDocumentNavigation(r)
 			if isNav && fp.RemoteIP != "" {
 				navOrder := ""
 				if reqFP != nil {

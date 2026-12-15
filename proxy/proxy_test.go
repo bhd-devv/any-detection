@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/binary"
@@ -636,5 +637,150 @@ func TestApplyFingerprintHeadersForwardedHost(t *testing.T) {
 	}
 	if got := req.Header.Get("X-Forwarded-Proto"); got != "https" {
 		t.Fatalf("X-Forwarded-Proto = %q", got)
+	}
+}
+
+func TestIsDocumentNavigation(t *testing.T) {
+	cases := []struct {
+		name   string
+		method string
+		target string
+		hdrs   map[string]string
+		want   bool
+	}{
+		{
+			name:   "real browser navigation to root",
+			method: http.MethodGet,
+			target: "https://inspector.test/",
+			hdrs: map[string]string{
+				"Sec-Fetch-Mode":            "navigate",
+				"Sec-Fetch-Dest":            "document",
+				"Accept":                    "text/html,application/xhtml+xml,image/avif,image/webp,*/*;q=0.8",
+				"Upgrade-Insecure-Requests": "1",
+			},
+			want: true,
+		},
+		{
+			name:   "real browser navigation to login",
+			method: http.MethodGet,
+			target: "https://inspector.test/login",
+			hdrs: map[string]string{
+				"Sec-Fetch-Mode": "navigate",
+				"Sec-Fetch-Dest": "document",
+			},
+			want: true,
+		},
+		{
+			name:   "nextjs rsc client navigation after login",
+			method: http.MethodGet,
+			target: "https://inspector.test/?_rsc=1abc2",
+			hdrs: map[string]string{
+				"Rsc":                    "1",
+				"Next-Router-State-Tree": "%5B%22%22%5D",
+				"Sec-Fetch-Mode":         "cors",
+				"Sec-Fetch-Dest":         "empty",
+				"Accept":                 "*/*",
+			},
+			want: false,
+		},
+		{
+			name:   "nextjs rsc without sec-fetch-mode",
+			method: http.MethodGet,
+			target: "https://inspector.test/?_rsc=1abc2",
+			hdrs: map[string]string{
+				"Rsc":    "1",
+				"Accept": "*/*",
+			},
+			want: false,
+		},
+		{
+			name:   "nextjs prefetch without sec-fetch-mode",
+			method: http.MethodGet,
+			target: "https://inspector.test/",
+			hdrs: map[string]string{
+				"Next-Router-Prefetch": "1",
+			},
+			want: false,
+		},
+		{
+			name:   "plain fetch to root",
+			method: http.MethodGet,
+			target: "https://inspector.test/",
+			hdrs: map[string]string{
+				"Sec-Fetch-Mode": "cors",
+				"Sec-Fetch-Dest": "empty",
+				"Accept":         "*/*",
+			},
+			want: false,
+		},
+		{
+			name:   "legacy client without sec-fetch-mode on root",
+			method: http.MethodGet,
+			target: "https://inspector.test/",
+			hdrs: map[string]string{
+				"Accept": "*/*",
+			},
+			want: true,
+		},
+		{
+			name:   "post to root",
+			method: http.MethodPost,
+			target: "https://inspector.test/",
+			hdrs: map[string]string{
+				"Sec-Fetch-Mode": "navigate",
+			},
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.target, nil)
+			for k, v := range tc.hdrs {
+				req.Header.Set(k, v)
+			}
+			if got := isDocumentNavigation(req); got != tc.want {
+				t.Fatalf("isDocumentNavigation() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+
+	// Verify fingerprintHandler caches real document navigation and does not overwrite
+	// it with a subsequent Next.js RSC request to "/".
+	navs := newNavCache()
+	handler := fingerprintHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), navs, "")
+
+	fp := &ConnFingerprint{
+		RemoteIP:  "1.2.3.4",
+		H2Snooper: newH2SnooperConn(nil),
+	}
+	ua := "Mozilla/5.0 Chrome/158.0.0.0"
+
+	docReq := httptest.NewRequest(http.MethodGet, "https://inspector.test/login", nil)
+	docReq.Header.Set("User-Agent", ua)
+	docReq.Header.Set("Sec-Fetch-Mode", "navigate")
+	docReq.Header.Set("Sec-Fetch-Dest", "document")
+	docReq.Header.Set("Accept", "text/html,image/avif")
+	docReq.Header.Set("Upgrade-Insecure-Requests", "1")
+	docReq = docReq.WithContext(context.WithValue(docReq.Context(), connCtxKey{}, fp))
+	handler.ServeHTTP(httptest.NewRecorder(), docReq)
+
+	rscReq := httptest.NewRequest(http.MethodGet, "https://inspector.test/?_rsc=1", nil)
+	rscReq.Header.Set("User-Agent", ua)
+	rscReq.Header.Set("Rsc", "1")
+	rscReq.Header.Set("Sec-Fetch-Mode", "cors")
+	rscReq.Header.Set("Sec-Fetch-Dest", "empty")
+	rscReq.Header.Set("Accept", "*/*")
+	rscReq = rscReq.WithContext(context.WithValue(rscReq.Context(), connCtxKey{}, fp))
+	handler.ServeHTTP(httptest.NewRecorder(), rscReq)
+
+	cached := navs.get("1.2.3.4", ua)
+	if cached == nil {
+		t.Fatal("expected navCache entry from document navigation, got nil")
+	}
+	if cached.Accept != "text/html,image/avif" || cached.UpgradeInsecureRequests != "1" {
+		t.Fatalf("navCache was overwritten or corrupted: %+v", cached)
 	}
 }
