@@ -27,6 +27,7 @@
 | `SUB2API_API_KEY` | Так (для AI) | — | Bearer-токен для `sub2api` |
 | `SUB2API_MODEL` | Ні | `astra 6.3` | Назва моделі в `sub2api` |
 | `SUB2API_TIMEOUT_MS` | Ні | `60000` | Таймаут AI-запитів у мілісекундах |
+| `SUB2API_REASONING_EFFORT` | Ні | `high` | `reasoning_effort` у запиті (`none`/`minimal`/`low`/`medium`/`high`/`xhigh`; `default` — не передавати). `temperature` і ліміт токенів не передаються |
 | `NETWORK_PROBE_URL` | Ні | — | Зовнішня TLS-проба, яку браузер викликає напряму. Підходить лише сервіс з `Access-Control-Allow-Origin` (напр. `https://check.ja3.zone/` — тільки JA3). `tls.peet.ws` CORS не віддає, тому з браузера не працює. Без проби й без Go-проксі шар TLS/HTTP2/TCP буде «бракує даних» |
 | `DNS_PROBE_DOMAIN` | Ні | — | Опціональний власний wildcard-домен для DNS Leak тесту (fallback — `bash.ws`) |
 | `DNS_PROBE_RESULT_URL` | Ні | — | URL API результатів власного DNS-сервера з плейсхолдером `{sessionId}` |

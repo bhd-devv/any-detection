@@ -205,8 +205,6 @@ async function callWithStrictSchemaFallback(
     try {
       const result = await chatCompletion({
         messages,
-        temperature: 0.2,
-        maxTokens: 900,
         responseFormat: attempt.responseFormat,
       });
       return { result, schemaMode: attempt.schemaMode };

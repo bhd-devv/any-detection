@@ -12,8 +12,6 @@ export type ResponseFormat =
 export interface ChatCompletionOptions {
   messages: ChatMessage[];
   model?: string;
-  temperature?: number;
-  maxTokens?: number;
   responseFormat?: ResponseFormat;
 }
 
@@ -137,11 +135,10 @@ export async function chatCompletion(
       stream: false,
     };
 
-    if (typeof options.temperature === "number") {
-      body.temperature = options.temperature;
-    }
-    if (typeof options.maxTokens === "number") {
-      body.max_tokens = options.maxTokens;
+    // temperature і ліміт токенів не передаються: моделі з міркуваннями
+    // відхиляють temperature, а ліміт обрізав би міркування разом з відповіддю.
+    if (config.reasoningEffort) {
+      body.reasoning_effort = config.reasoningEffort;
     }
     if (options.responseFormat) {
       body.response_format = options.responseFormat;

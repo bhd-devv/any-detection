@@ -22,8 +22,6 @@ export async function POST() {
           content: "Reply with a short confirmation that you are online.",
         },
       ],
-      temperature: 0,
-      maxTokens: 32,
     });
 
     return NextResponse.json(

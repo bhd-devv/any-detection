@@ -15,6 +15,19 @@ export interface AiConfig {
   apiKey: string;
   model: string;
   timeoutMs: number;
+  /** reasoning_effort для sub2api; null — не передавати (рівень обирає модель). */
+  reasoningEffort: ReasoningEffort | null;
+}
+
+export const REASONING_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh"] as const;
+export type ReasoningEffort = (typeof REASONING_EFFORTS)[number];
+
+export function parseReasoningEffort(raw: string | undefined): ReasoningEffort | null {
+  const value = (raw ?? "high").trim().toLowerCase();
+  if (value === "" || value === "default" || value === "off") return null;
+  return (REASONING_EFFORTS as readonly string[]).includes(value)
+    ? (value as ReasoningEffort)
+    : "high";
 }
 
 export interface NetworkProbeConfig {
@@ -74,6 +87,7 @@ export function getAiConfig(): AiConfig {
     apiKey,
     model,
     timeoutMs,
+    reasoningEffort: parseReasoningEffort(process.env.SUB2API_REASONING_EFFORT),
   };
 }
 
